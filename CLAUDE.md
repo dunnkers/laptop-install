@@ -41,6 +41,14 @@ Application configuration scripts follow this pattern:
 - Key modifier flag `1835008` represents the Hyperkey (Caps Lock remapped via Hyperkey app)
 - Key modifier flag `1966080` represents Hyperkey + Shift
 
+### Finder Quick Actions and `bin/`
+
+[install_quickactions.sh](install_quickactions.sh) generates Automator Quick Actions in `~/Library/Services` (`install_quick_action_service "Name" "$SCRIPT" ["uti ..."]`; the optional UTIs limit which files it shows for):
+- **Archive**: dates a file and moves it into the iCloud Drive Archive year folder.
+- **Send to reMarkable** (PDF/EPUB only): runs [bin/send-to-remarkable](bin/send-to-remarkable) `--choose`, which finds the tablet (USB, last working address, mDNS `imx8mm-ferrari.local`), asks for a folder, and uploads through the tablet's web interface over an SSH tunnel, so no metadata writing or UI restart is needed. Needs root SSH key auth to the tablet via `~/.ssh/config`. EPUBs get the book's own title and take about a minute to convert on the tablet. `send-to-remarkable --help` for CLI use.
+
+This repo is public: keep personal data (IP addresses, document names, keys, emails) out of scripts.
+
 ### Special Configuration Files
 
 - [linearmouse.json](linearmouse.json): JSON configuration for LinearMouse that maps mouse buttons to macOS gestures. Copied to `~/.config/linearmouse/` during installation.

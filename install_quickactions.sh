@@ -6,11 +6,18 @@ ICLOUD_ARCHIVE_ROOT="${HOME}/Library/Mobile Documents/com~apple~CloudDocs/Archiv
 # Installs a Finder "Run Shell Script" Quick Action. Appears in Finder under
 # the right-click menu > Quick Actions, for files/folders.
 #
-# Usage: install_quick_action_service "Service Name" "$SHELL_SCRIPT"
+# Usage: install_quick_action_service "Service Name" "$SHELL_SCRIPT" ["uti1 uti2 ..."]
+# The optional third argument limits the action to these file types (default: any item).
 install_quick_action_service() {
 	local SERVICE_NAME="$1"
 	local COMMAND_STRING="$2"
+	local FILE_TYPES="${3:-public.item}"
 	local SERVICE_DIR="${HOME}/Library/Services/${SERVICE_NAME}.workflow/Contents"
+	local TYPES_XML="" uti
+	for uti in ${FILE_TYPES}; do
+		TYPES_XML="${TYPES_XML}				<string>${uti}</string>
+"
+	done
 
 	mkdir -p "${SERVICE_DIR}"
 
@@ -37,8 +44,7 @@ install_quick_action_service() {
 			</dict>
 			<key>NSSendFileTypes</key>
 			<array>
-				<string>public.item</string>
-			</array>
+${TYPES_XML}			</array>
 		</dict>
 	</array>
 </dict>
@@ -179,12 +185,14 @@ WFLOW
 	# Substitute the command string (XML-escape & < >) and fresh UUIDs.
 	local ESCAPED
 	ESCAPED=$(printf '%s' "${COMMAND_STRING}" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-	python3 - "$SERVICE_DIR/document.wflow" <<PYEOF
+	# The command goes in as an argument, not pasted into the Python source, so quotes in
+	# it (e.g. a trailing "\$@") cannot break the string literal.
+	python3 - "$SERVICE_DIR/document.wflow" "${ESCAPED}" <<'PYEOF' || { echo "✗ '${SERVICE_NAME}' Quick Action failed." >&2; return 1; }
 import sys
 path = sys.argv[1]
 with open(path) as fh:
     data = fh.read()
-data = data.replace("{{COMMAND_STRING}}", """${ESCAPED}""")
+data = data.replace("{{COMMAND_STRING}}", sys.argv[2])
 import uuid
 data = data.replace("INPUT-UUID", str(uuid.uuid4()).upper())
 data = data.replace("OUTPUT-UUID", str(uuid.uuid4()).upper())
@@ -217,6 +225,30 @@ for f in "\$@"; do
 done
 SCRIPT
 install_quick_action_service "Archive" "${ARCHIVE_SCRIPT}"
+
+# "Send to reMarkable": uploads the selected PDFs/EPUBs to a reMarkable tablet over SSH,
+# asking for the folder (and the title, for one file). See bin/send-to-remarkable.
+# The action calls the script in this checkout; re-run this installer if the repo moves.
+# The script reports its own errors in an alert, so the action ends with `|| true` to
+# avoid a second, generic Automator error dialog.
+REPO_DIR=$(cd "$(dirname "$0")" && pwd)
+case "${REPO_DIR}" in
+	*[\"\$\`\\]*)
+		# The path is pasted into the generated zsh script; these characters would break
+		# the quoting (or run as code).
+		echo "✗ 'Send to reMarkable' skipped: the repo path contains \", \$, \` or \\: ${REPO_DIR}" >&2 ;;
+	*)
+		read -r -d '' REMARKABLE_SCRIPT <<SCRIPT || true
+s="${REPO_DIR}/bin/send-to-remarkable"
+if [[ ! -x "\$s" ]]; then
+  osascript -e 'on run argv' -e 'display alert "Send to reMarkable" message ("Not found: " & item 1 of argv & ". Re-run install_quickactions.sh from the laptop-install repo.") as critical' -e 'end run' "\$s"
+  exit 0
+fi
+"\$s" --choose "\$@" || true
+SCRIPT
+		install_quick_action_service "Send to reMarkable" "${REMARKABLE_SCRIPT}" \
+			"com.adobe.pdf org.idpf.epub-container" ;;
+esac
 
 # Remove the superseded Quick Actions.
 rm -rf "${HOME}/Library/Services/Prepend Date.workflow" "${HOME}/Library/Services/Move to Archive.workflow"

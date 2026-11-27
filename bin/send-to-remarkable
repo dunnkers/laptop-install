@@ -1,0 +1,371 @@
+#!/bin/bash
+# send-to-remarkable: upload PDFs/EPUBs to a reMarkable tablet over SSH, into any folder.
+#
+# Uses the tablet's own web interface (the "USB web interface", which listens on
+# 10.11.99.1:80 on the tablet even without a cable) through an SSH tunnel, so the
+# tablet creates the document metadata itself and no UI restart is needed. Works over
+# USB, home WiFi or a phone hotspot.
+#
+# Usage:
+#   send-to-remarkable [options] FILE...
+#     -f, --folder NAME   target folder: its name, its full path ("Work › Papers") or its
+#                         uuid; default is the library root
+#     -t, --title TITLE   PDF title (one file only); default is the file name. EPUBs always
+#                         get the title stored in the book itself (the tablet reads it)
+#     -c, --choose        pick the folder (and the title, for one PDF) in a dialog
+#     -l, --list-folders  print the tablet's folders (uuid, path) and exit
+#     -h, --help
+#
+# Finding the tablet (first one that answers on port 22 and has a reMarkable library):
+#   $REMARKABLE_HOST if set (only that), else the last host that worked, then USB
+#   (10.11.99.1), then mDNS names: imx8mm-ferrari.local (Paper Pro) and remarkable.local.
+#   Add more with REMARKABLE_HOSTS="host1 host2".
+#
+# Host key: every address is checked against ONE pinned key (HostKeyAlias, default
+# "remarkable-tablet" in ~/.ssh/known_hosts), so a different device answering on a
+# remembered address or a spoofed .local name is refused. The first run trusts the key it
+# sees (run it first on a network you trust, or over USB). After a tablet reset:
+#   ssh-keygen -R remarkable-tablet
+#
+# Needs: root SSH to the tablet (Developer Mode on the Paper Pro) with key auth set up in
+# ~/.ssh/config or an agent; "USB web interface" enabled in the tablet's Storage settings.
+set -euo pipefail
+
+XOCHITL=/home/root/.local/share/remarkable/xochitl
+WEB_UI=10.11.99.1:80
+CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/send-to-remarkable
+LOCK=$CACHE_DIR/upload.lock   # one upload at a time: the web UI has one global "current folder"
+RM_USER=${REMARKABLE_USER:-root}
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10
+          -o HostKeyAlias="${REMARKABLE_HOSTKEY_ALIAS:-remarkable-tablet}"
+          -o StrictHostKeyChecking=accept-new -o CheckHostIP=no)
+
+folder="" title="" choose=0 list_only=0 gui=0 files=()
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
+# Report to the terminal, or with a notification/alert when run from Finder (--choose
+# without a terminal).
+notify() {
+  osascript - "$*" >/dev/null 2>&1 <<'OSA' || true
+on run argv
+  display notification (item 1 of argv) with title "Send to reMarkable"
+end run
+OSA
+}
+info() {
+  echo "$*"
+  if [[ $gui -eq 1 ]]; then notify "$*"; fi
+}
+die() {
+  trap - ERR
+  echo "send-to-remarkable: $*" >&2
+  if [[ $gui -eq 1 ]]; then
+    osascript - "$*" >/dev/null 2>&1 <<'OSA' || true
+on run argv
+  display alert "Send to reMarkable" message (item 1 of argv) as critical
+end run
+OSA
+  fi
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -f|--folder) folder=${2:?--folder needs a value}; shift 2 ;;
+    -t|--title) title=${2:?--title needs a value}; shift 2 ;;
+    -c|--choose) choose=1; shift ;;
+    -l|--list-folders) list_only=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; files+=("$@"); break ;;
+    -*) usage >&2; exit 2 ;;
+    *) files+=("$1"); shift ;;
+  esac
+done
+[[ $choose -eq 1 && ! -t 0 ]] && gui=1
+# Any unexpected failure (set -e) still gets an alert when run from Finder.
+trap 'die "unexpected error at line $LINENO (run send-to-remarkable in Terminal for details)"' ERR
+
+if [[ $list_only -eq 0 ]]; then
+  [[ ${#files[@]} -gt 0 ]] || { usage >&2; exit 2; }
+  [[ -z $title || ${#files[@]} -eq 1 ]] || die "--title works with one file only"
+  for f in "${files[@]}"; do
+    [[ -f $f ]] || die "not a file: $f"
+    case $(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]') in
+      pdf|epub) ;;
+      *) die "only PDF and EPUB files can be sent: $(basename "$f")" ;;
+    esac
+  done
+fi
+
+# Short path under /tmp: the ssh control socket path must stay under 104 bytes.
+work=$(mktemp -d /tmp/s2rm.XXXXXX)
+ctl="" probe_pids=() have_lock=0
+cleanup() {
+  local p s
+  # Stop probes still connecting. `jobs -pr` lists only children bash knows are still
+  # running, so a finished probe's PID (possibly reused by another process) is never
+  # signalled; `wait` reaps them quietly (no "Terminated" job notice).
+  for p in $(jobs -pr); do
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  done
+  if [[ $have_lock -eq 1 ]]; then rm -rf "$LOCK"; fi
+  for s in "$work"/c*; do
+    [[ -S $s ]] && ssh -S "$s" -O exit tablet >/dev/null 2>&1 || true
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+# --- find the tablet -------------------------------------------------------------------
+host=""
+candidates() {
+  if [[ -n ${REMARKABLE_HOST:-} ]]; then echo "$REMARKABLE_HOST"; return; fi
+  [[ -s $CACHE_DIR/host ]] && cat "$CACHE_DIR/host"
+  echo 10.11.99.1
+  for h in ${REMARKABLE_HOSTS:-}; do echo "$h"; done
+  echo imx8mm-ferrari.local
+  echo remarkable.local
+}
+# Probe every candidate at once and keep the first that answers, so an address this Mac
+# cannot reach (old address, or the tablet's IPv4 on an IPv6-only iPhone hotspot, which a
+# .local name also resolves to) never costs a timeout. Each probe opens a master SSH
+# connection (ControlPersist backgrounds it), reused afterwards for every command and the
+# tunnel; ControlPersist=120 makes an orphaned master (script killed) exit on its own.
+# The probe is ssh itself: `nc` needs ~5 s to resolve a .local name, `ssh -f -N` 3-6 s.
+hosts=()
+while read -r h; do hosts+=("$h"); done < <(candidates | awk 'NF && !seen[$0]++')
+for i in "${!hosts[@]}"; do
+  ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -o ControlPersist=120 -S "$work/c$i" \
+    "$RM_USER@${hosts[$i]}" "test -d $XOCHITL" </dev/null >/dev/null 2>"$work/e$i" &
+  probe_pids[$i]=$!
+done
+deadline=$((SECONDS + 20))   # generous: mDNS lookups alone can take 5 s on a busy hotspot
+while [[ -z $host && $SECONDS -lt $deadline ]]; do
+  running=0
+  for i in "${!hosts[@]}"; do
+    p=${probe_pids[$i]}
+    [[ -n $p ]] || continue
+    if kill -0 "$p" 2>/dev/null; then running=1; continue; fi
+    probe_pids[$i]=""
+    if wait "$p" 2>/dev/null; then host=${hosts[$i]}; ctl="$work/c$i"; break; fi
+  done
+  [[ -n $host || $running -eq 1 ]] || break
+  [[ -n $host ]] || sleep 0.1
+done
+if [[ -z $host ]]; then
+  # Say why when it is not just "unreachable": a changed host key (tablet reset) or a
+  # refused key looks very different from a sleeping tablet.
+  errs=$(cat "$work"/e* 2>/dev/null || true)
+  if grep -q "HOST IDENTIFICATION HAS CHANGED\|Host key verification failed" <<<"$errs"; then
+    die "the tablet's SSH host key changed (after a reset?). If you trust it: ssh-keygen -R ${REMARKABLE_HOSTKEY_ALIAS:-remarkable-tablet}"
+  elif grep -q "Permission denied" <<<"$errs"; then
+    die "the tablet refused the SSH key (is your key agent unlocked, and the key in the tablet's authorized_keys?)"
+  fi
+  die "reMarkable not found (tried: ${hosts[*]}). Is it awake, on the same network or USB, with SSH enabled?"
+fi
+
+tablet() { ssh -S "$ctl" tablet "$@"; }
+
+# Remember the tablet's own network addresses and the name that worked, for next time.
+addrs=$(tablet "ip -o addr show scope global" 2>/dev/null |
+  awk '$3 ~ /^inet6?$/ {sub(/\/.*/, "", $4); if ($4 !~ /^10\.11\.99\./) print $4}') || addrs=""
+mkdir -p "$CACHE_DIR"
+{ [[ -n $addrs ]] && printf '%s\n' "$addrs"; echo "$host"; } | awk '!seen[$0]++' > "$CACHE_DIR/host"
+
+# --- folders ---------------------------------------------------------------------------
+# JSON parsing happens in JavaScript for Automation (built into macOS; the tablet has no
+# python, and /usr/bin/python3 needs the Xcode tools).
+read -r -d '' JXA <<'JS' || true
+ObjC.import('Foundation');
+function readFile(p) {
+  return $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null).js;
+}
+function run(argv) {
+  var mode = argv[0], text = readFile(argv[1]);
+  if (mode === 'folders') {           // lines "uuid<TAB>metadata json" -> "uuid<TAB>path"
+    var meta = {};
+    text.split('\n').forEach(function (line) {
+      var i = line.indexOf('\t');
+      if (i < 0) return;
+      try { meta[line.slice(0, i)] = JSON.parse(line.slice(i + 1)); } catch (e) {}
+    });
+    var pathOf = function (id, depth) {
+      var m = meta[id];
+      if (!m || depth > 50) return null;
+      if (m.deleted || m.parent === 'trash') return null;
+      if (!m.parent) return m.visibleName;
+      var up = pathOf(m.parent, depth + 1);
+      return up === null ? null : up + ' › ' + m.visibleName;
+    };
+    var out = [], count = {};
+    Object.keys(meta).forEach(function (id) {
+      if (meta[id].type !== 'CollectionType') return;
+      var p = pathOf(id, 0);
+      if (p !== null) { out.push([p, id]); count[p] = (count[p] || 0) + 1; }
+    });
+    // Same-named folders in one place: add the uuid prefix so each label stays pickable.
+    out.forEach(function (r) { if (count[r[0]] > 1) r[0] += ' [' + r[1].slice(0, 8) + ']'; });
+    out.sort(function (a, b) { return a[0].localeCompare(b[0], undefined, { numeric: true }); });
+    return out.map(function (r) { return r[1] + '\t' + r[0]; }).join('\n');
+  }
+  if (mode === 'new-doc') {           // listings after, before [, expected name] -> new name
+    var before = {};
+    JSON.parse(readFile(argv[2])).forEach(function (d) { before[d.ID] = true; });
+    var added = JSON.parse(text).filter(function (d) {
+      return !before[d.ID] && d.Type !== 'CollectionType';
+    });
+    // Prefer the expected title (PDFs), compared in one Unicode form: macOS file names
+    // are often decomposed (NFD), the tablet may store composed (NFC). Otherwise, e.g.
+    // for EPUBs (titled by the book), take the only new document there is.
+    var nfc = function (s) { return String(s || '').normalize('NFC'); };
+    var want = nfc(argv[3]);
+    var hit = added.filter(function (d) { return nfc(d.VisibleName) === want; });
+    if (want && hit.length) return hit[0].VisibleName;
+    return added.length === 1 ? added[0].VisibleName : '';
+  }
+  throw new Error('unknown mode ' + mode);
+}
+JS
+jxa() { osascript -l JavaScript -e "$JXA" "$@"; }
+
+tablet "cd $XOCHITL && for f in *.metadata; do grep -q CollectionType \"\$f\" || continue; \
+  printf '%s\t' \"\${f%.metadata}\"; tr -d '\n\r' < \"\$f\"; echo; done" > "$work/meta.txt"
+jxa folders "$work/meta.txt" > "$work/folders.tsv"
+
+if [[ $list_only -eq 1 ]]; then cat "$work/folders.tsv"; exit 0; fi
+
+# Cancel (AppleScript error -128) quits quietly; any other dialog failure (e.g. macOS
+# denied automation permission) is reported.
+dialog_failed() {
+  if grep -q -- '-128' "$work/osa.err" 2>/dev/null; then exit 0; fi
+  die "the dialog failed: $(tail -n 1 "$work/osa.err" 2>/dev/null)"
+}
+
+ROOT_LABEL="Library (top level)"
+folder_id="" folder_label=$ROOT_LABEL
+if [[ $choose -eq 1 ]]; then
+  paths=()
+  while IFS=$'\t' read -r _ p; do paths+=("$p"); done < "$work/folders.tsv"
+  picked=$(osascript - "$ROOT_LABEL" ${paths[@]+"${paths[@]}"} 2>"$work/osa.err" <<'OSA'
+on run argv
+  set r to choose from list argv with title "Send to reMarkable" with prompt "Folder on the tablet:" default items {item 1 of argv}
+  if r is false then return ""
+  return item 1 of r
+end run
+OSA
+  ) || dialog_failed
+  [[ -n $picked ]] || exit 0
+  folder=$picked
+  [[ $picked == "$ROOT_LABEL" ]] && folder=""
+  if [[ ${#files[@]} -eq 1 && -z $title && $(printf '%s' "${files[0]##*.}" | tr '[:upper:]' '[:lower:]') == pdf ]]; then
+    b=$(basename "${files[0]}"); b=${b%.*}
+    title=$(osascript - "$b" 2>"$work/osa.err" <<'OSA'
+on run argv
+  set r to display dialog "Title on the tablet:" default answer (item 1 of argv) with title "Send to reMarkable" buttons {"Cancel", "Send"} default button "Send"
+  return text returned of r
+end run
+OSA
+    ) || dialog_failed
+  fi
+fi
+if [[ -n $folder ]]; then
+  # An exact uuid or full path wins; only then fall back to the last path component. The
+  # query goes in via the environment: `awk -v` would mangle backslashes in it.
+  matches=$(Q=$folder awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q' "$work/folders.tsv")
+  if [[ -z $matches ]]; then
+    matches=$(Q=$folder awk -F'\t' 'BEGIN {q = ENVIRON["Q"]}
+      {n = split($2, p, " › "); if (p[n] == q) print}' "$work/folders.tsv")
+  fi
+  [[ -n $matches ]] || die "no folder '$folder' on the tablet (see --list-folders)"
+  [[ $(printf '%s\n' "$matches" | wc -l | tr -d ' ') -eq 1 ]] ||
+    die "folder name '$folder' is ambiguous, use its full path or uuid: $(printf '%s\n' "$matches" | cut -f2 | tr '\n' ';')"
+  folder_id=$(printf '%s' "$matches" | cut -f1)
+  folder_label=$(printf '%s' "$matches" | cut -f2)
+fi
+
+# --- tunnel to the web interface and upload --------------------------------------------
+port=""
+for try in 1 2 3; do
+  p=$((20000 + RANDOM % 10000))
+  if ssh -S "$ctl" -O forward -L "127.0.0.1:$p:$WEB_UI" tablet >/dev/null 2>&1; then
+    port=$p; break; fi
+done
+[[ -n $port ]] || die "could not open an SSH tunnel to $host"
+web=http://127.0.0.1:$port
+
+# The web UI uploads into its "current folder", which listing a folder sets. That state
+# is global on the tablet, so hold a lock from here on: a second run (another file sent
+# from Finder meanwhile) waits instead of switching the folder under this upload.
+mkdir -p "$CACHE_DIR"
+waited=0
+until mkdir "$LOCK" 2>/dev/null; do
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [[ -n $owner ]] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
+  if [[ $waited -eq 0 ]]; then
+    echo "waiting for another send-to-remarkable run to finish…" >&2
+    if [[ $gui -eq 1 ]]; then notify "Waiting for another upload to finish…"; fi
+  fi
+  [[ $waited -lt 900 ]] || die "another send-to-remarkable run is still uploading (lock: $LOCK)"
+  sleep 1; waited=$((waited + 1))
+done
+have_lock=1; echo $$ > "$LOCK/pid"
+
+select_folder() { curl -sf -m 20 -X POST "$web/documents/$folder_id" -o "$1"; }
+# Retry briefly: the web interface needs some seconds after the tablet wakes or its UI restarts.
+for try in 1 2 3 4 5 6; do
+  select_folder /dev/null && break
+  [[ $try -eq 6 ]] &&
+    die "the tablet's web interface does not answer; turn on Settings > Storage > USB web interface"
+  sleep 3
+done
+
+if [[ $gui -eq 1 ]]; then
+  n=${#files[@]}
+  if [[ $n -eq 1 ]]; then notify "Sending '$(basename "${files[0]}")' to $folder_label…"
+  else notify "Sending $n documents to $folder_label…"; fi
+fi
+
+sent=0
+for f in "${files[@]}"; do
+  ext=$(printf '%s' "${f##*.}" | tr '[:upper:]' '[:lower:]')
+  name=$(basename "$f"); name=${name%.*}
+  if [[ $ext == pdf ]]; then
+    mime=application/pdf wait_s=20
+    if [[ -n $title ]]; then name=$title; fi
+  else
+    # The tablet titles EPUBs from the book's own metadata and converts them first,
+    # which takes about a minute for a large book.
+    mime=application/epub+zip wait_s=300
+    if [[ -n $title ]]; then echo "note: EPUBs keep the title stored in the book; --title ignored" >&2; fi
+  fi
+  # '/' cannot be in a file name; curl percent-encodes '"' in the upload name ("%22").
+  name=${name//\//-}; name=${name//\"/\'}
+  expect=""; [[ $ext == pdf ]] && expect=$name
+  mkdir -p "$work/up"; up="$work/up/$name.$ext"
+  cp "$f" "$up"                         # for a PDF, the uploaded file name becomes the title
+  # curl -F splits an unquoted path at ',' and ';', so quote it (escaping \ and ").
+  q=${up//\\/\\\\}; q=${q//\"/\\\"}
+  select_folder "$work/before.json" || die "lost the connection to the tablet"
+  code=$(curl -s -m 900 -o "$work/resp" -w '%{http_code}' \
+    -H "Origin: http://10.11.99.1" -H "Referer: http://10.11.99.1/" \
+    -F "file=@\"$q\";type=$mime" "$web/upload") || code=000
+  [[ $code == 201 ]] || die "upload of '$name' failed (HTTP $code): $(head -c 200 "$work/resp" 2>/dev/null)"
+  rm -f "$up"
+  # Confirm by the new document id in the folder, not by name (EPUB titles differ).
+  new="" end=$((SECONDS + wait_s))
+  while [[ -z $new && $SECONDS -lt $end ]]; do
+    sleep 2
+    if select_folder "$work/after.json"; then
+      new=$(jxa new-doc "$work/after.json" "$work/before.json" "$expect") || new=""
+    fi
+  done
+  [[ -n $new ]] || die "'$name' was accepted but did not show up in $folder_label within ${wait_s}s"
+  name=$new
+  echo "sent: $name -> $folder_label"
+  sent=$((sent + 1))
+done
+
+if [[ $sent -eq 1 ]]; then info "Sent '$name' to $folder_label"
+else info "Sent $sent documents to $folder_label"; fi

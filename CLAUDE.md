@@ -47,6 +47,8 @@ Application configuration scripts follow this pattern:
 - **Archive**: dates a file and moves it into the iCloud Drive Archive year folder.
 - **Send to reMarkable** (PDF/EPUB only): runs [bin/send-to-remarkable](bin/send-to-remarkable) `--choose`, which finds the tablet (USB, last working address, mDNS `imx8mm-ferrari.local`), asks for a folder, and uploads through the tablet's web interface over an SSH tunnel, so no metadata writing or UI restart is needed. Needs root SSH key auth to the tablet via `~/.ssh/config`. EPUBs get the book's own title and take about a minute to convert on the tablet. `send-to-remarkable --help` for CLI use.
 
+[remarkable/rm-import](remarkable/rm-import) is the tablet-side counterpart (BusyBox sh, runs ON the tablet) for an iPhone share-sheet shortcut with Secure ShellFish: the shortcut creates a batch directory (`rm-import --new-batch`), uploads into it, and runs `rm-import --batch DIR b64:<folder>`. It selects the folder with `wget` and uploads with a hand-written HTTP request over `nc` (the web interface rejects BusyBox wget's uploads with HTTP 400). The shortcut steps are in its header. [remarkable/rm-lock](remarkable/rm-lock) is the upload lock both sides share (a lease in `/tmp/rm-upload.lock` on the tablet, renewed every 15 s, abandoned after 60 s), because the web interface's "current folder" is global; the Mac pipes it to the tablet's `sh`. Install or update both on the tablet with `bin/send-to-remarkable --install-tablet-import`.
+
 This repo is public: keep personal data (IP addresses, document names, keys, emails) out of scripts.
 
 ### Special Configuration Files

@@ -1,0 +1,246 @@
+#!/bin/sh
+# rm-import: runs ON a reMarkable tablet (BusyBox sh). Imports a PDF/EPUB into the library,
+# into any folder, through the tablet's own web interface (the "USB web interface", which
+# listens on 10.11.99.1:80 on the tablet even without a cable). The tablet writes the
+# document metadata itself, so no UI restart is needed.
+#
+# Made for an iPhone share-sheet shortcut with Secure ShellFish. Each share gets its own
+# batch directory under /home/root/inbox, so a share only ever imports its own files, and
+# the folder name travels base64-encoded, so no quote in it can break the command.
+#
+# Usage:
+#   rm-import FILE [FOLDER] [TITLE]
+#       FOLDER: name, full path ("Work › Papers") or uuid, or "b64:" + its base64; empty
+#               or omitted = library root
+#       TITLE:  PDF title (default: the file name); EPUBs always get the book's own title
+#       A FILE under /home/root/inbox is removed after a successful import.
+#   rm-import --new-batch          create a batch directory for one share; prints its path
+#   rm-import --batch DIR [FOLDER] import every PDF/EPUB in DIR (oldest first) into FOLDER,
+#                                  then remove DIR if it is empty; failed files stay
+#   rm-import --list               "Library (top level)" and every folder path, one per line
+#   rm-import --list-ids           "uuid<TAB>path" per folder
+#
+# iPhone shortcut (Shortcuts app; ShellFish actions, server = the tablet; host
+# imx8mm-ferrari.local, the Paper Pro's mDNS name). Working as of 2026-11-28:
+#   1. Receive Files and PDFs (only those) from the Share Sheet
+#   2. ShellFish "Run Command":  /home/root/bin/rm-import --list
+#   3. Split Text (output of 2) by New Lines; Choose from List  -> Chosen Item
+#   4. Encode (Chosen Item) with base64, Line Breaks: None       -> Folder
+#   5. ShellFish "Run Command":  /home/root/bin/rm-import --new-batch   -> Batch
+#   6. ShellFish "Upload" Shortcut Input to the tablet at  <Batch>/  -- the trailing "/"
+#      matters (without it ShellFish treats the path as the file name and fails with
+#      "already exists"); Create Directory: off
+#   7. ShellFish "Run Command":  /home/root/bin/rm-import --batch <Batch> b64:<Folder>
+#      (<Batch> = output of 5, not of 2)
+#   8. Show Notification (output of 7)
+#
+# Installed with rm-lock (the upload lock shared with send-to-remarkable on a Mac) into
+# /home/root/bin by `send-to-remarkable --install-tablet-import` (laptop-install repo).
+# Needs the tablet's "USB web interface" setting on.
+set -eu
+
+XOCHITL=/home/root/.local/share/remarkable/xochitl
+WEB=http://10.11.99.1
+INBOX=/home/root/inbox
+ROOT_LABEL="Library (top level)"
+SEP=" › "
+LOCKSH="${0%/*}/rm-lock"
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+work="" token="tablet:$$:$(date +%s)" have_lock=0 renewer="" ncpid=""
+cleanup() {
+  if [ -n "$renewer" ]; then kill "$renewer" 2>/dev/null || true; fi
+  if [ -n "$ncpid" ]; then kill "$ncpid" 2>/dev/null || true; fi
+  if [ "$have_lock" -eq 1 ]; then "$LOCKSH" release "$token" || true; fi
+  if [ -n "$work" ]; then rm -rf "$work"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# awk function: value of "key": "..." in a one-line JSON object (handles \" and \\).
+AWK_STR='
+  function str(s, key,   v) {
+    if (!match(s, "\"" key "\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\"")) return ""
+    v = substr(s, RSTART, RLENGTH)
+    sub("^\"" key "\"[ \t]*:[ \t]*\"", "", v); sub("\"$", "", v)
+    gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
+    return v
+  }'
+
+# "uuid<TAB>path" for every folder not in the trash, sorted by path. Paths of same-named
+# folders in one place get a uuid prefix, so each label stays unique.
+list_folders() {
+  (
+    cd "$XOCHITL"
+    for f in *.metadata; do
+      [ -f "$f" ] || continue
+      printf '%s\t' "${f%.metadata}"; tr -d '\n\r' < "$f"; echo
+    done
+  ) | awk -F'\t' -v sep="$SEP" "$AWK_STR"'
+    function path(id, depth,   up) {
+      if (!(id in name) || depth > 50 || gone[id]) return ""
+      if (par[id] == "") return name[id]
+      up = path(par[id], depth + 1)
+      return up == "" ? "" : up sep name[id]
+    }
+    {
+      id = $1; j = $2
+      if (j !~ /"type"[ \t]*:[ \t]*"CollectionType"/) next
+      name[id] = str(j, "visibleName"); par[id] = str(j, "parent")
+      gone[id] = (j ~ /"deleted"[ \t]*:[ \t]*true/ || par[id] == "trash")
+    }
+    END {
+      for (id in name) { p[id] = path(id, 0); if (p[id] != "") n[p[id]]++ }
+      for (id in name) if (p[id] != "") {
+        label = p[id]; if (n[label] > 1) label = label " [" substr(id, 1, 8) "]"
+        print id "\t" label
+      }
+    }' | sort -t "$(printf '\t')" -k2
+}
+
+case ${1:-} in
+  --list) echo "$ROOT_LABEL"; list_folders | cut -f2; exit 0 ;;
+  --list-ids) list_folders; exit 0 ;;
+  ""|-h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+  --new-batch)
+    mkdir -p "$INBOX"
+    # Tidy up batch directories left empty by earlier shares (older than a day).
+    find "$INBOX" -maxdepth 1 -type d -name 'b.*' -mtime +1 -exec rmdir {} \; 2>/dev/null || true
+    # BusyBox mktemp fills exactly six X's. No trailing newline: Shortcuts passes this
+    # output on as the Upload destination.
+    printf '%s' "$(mktemp -d "$INBOX/b.XXXXXX")"; exit 0 ;;
+  --batch)
+    dir=$(printf '%s' "${2:-}" | tr -d ' \t\r\n')   # Shortcuts may add whitespace
+    case $dir in
+      "$INBOX"/b.*) case $dir in */../*|*/..|*/./*) die "not a batch directory: $dir" ;; esac ;;
+      *) die "not a batch directory: $dir" ;;
+    esac
+    [ -d "$dir" ] || die "no such batch directory: $dir"
+    ok=0 failed=0
+    work=$(mktemp /tmp/rm-import-batch.XXXXXX)   # file list; removed by cleanup
+    ls -tr "$dir" | grep -i -e '\.pdf$' -e '\.epub$' > "$work" || true
+    # One import per file, each taking the lock; keep going after a failure.
+    while IFS= read -r f; do
+      if "$0" "$dir/$f" "${3:-}" </dev/null; then ok=$((ok + 1)); else failed=$((failed + 1)); fi
+    done < "$work"
+    rmdir "$dir" 2>/dev/null || true
+    [ $((ok + failed)) -gt 0 ] || die "no PDF or EPUB in $dir"
+    [ "$failed" -eq 0 ] || die "$failed of $((ok + failed)) imports failed (kept in $dir)"
+    exit 0 ;;
+esac
+
+file=$1; folder=${2:-}; title=${3:-}
+[ -f "$file" ] || die "not a file: $file"
+case $file in
+  *.[pP][dD][fF]) ext=pdf mime=application/pdf wait_s=20 ;;
+  *.[eE][pP][uU][bB]) ext=epub mime=application/epub+zip wait_s=300 ;;
+  *) die "only PDF and EPUB files can be imported: ${file##*/}" ;;
+esac
+case $folder in
+  # Shortcuts' Base64 Encode may wrap lines; drop all whitespace before decoding.
+  b64:*) folder=$(printf '%s' "${folder#b64:}" | tr -d ' \t\r\n' | base64 -d 2>/dev/null) ||
+           die "bad base64 folder name" ;;
+esac
+[ "$folder" = "$ROOT_LABEL" ] && folder=""
+
+# --- target folder: exact uuid or full path first, then the last path component --------
+folder_id="" folder_label=$ROOT_LABEL
+if [ -n "$folder" ]; then
+  all=$(list_folders)
+  m=$(printf '%s\n' "$all" | Q=$folder awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q')
+  if [ -z "$m" ]; then
+    m=$(printf '%s\n' "$all" | Q=$folder awk -F'\t' -v sep="$SEP" 'BEGIN {q = ENVIRON["Q"]}
+      {n = split($2, p, sep); if (p[n] == q) print}')
+  fi
+  [ -n "$m" ] || die "no folder '$folder' on the tablet"
+  [ "$(printf '%s\n' "$m" | wc -l)" -eq 1 ] || die "folder '$folder' is ambiguous; use its full path"
+  folder_id=$(printf '%s' "$m" | cut -f1)
+  folder_label=$(printf '%s' "$m" | cut -f2)
+fi
+
+# --- title (PDFs): the uploaded file name becomes the document title --------------------
+base=${file##*/}; base=${base%.*}
+name=$base
+if [ "$ext" = pdf ] && [ -n "$title" ]; then name=$title; fi
+# No quotes or line breaks in the multipart header; '/' cannot be in a file name.
+name=$(printf '%s' "$name" | tr -d '\r\n' | tr '"/' "'-")
+[ -n "$name" ] || name=document
+
+# --- one upload at a time (shared with send-to-remarkable on a Mac), kept alive by renewal
+[ -x "$LOCKSH" ] || die "rm-lock is missing next to rm-import; re-run send-to-remarkable --install-tablet-import"
+"$LOCKSH" acquire "$token" 900 || die "another upload is still running"
+have_lock=1
+( while sleep 15; do "$LOCKSH" renew "$token" || exit 0; done ) &
+renewer=$!
+
+work=$(mktemp -d /home/root/.rm-import.XXXXXX)   # on /home: /tmp is small RAM storage
+
+# Lists a folder in the web UI, which also makes it the upload target.
+select_folder() { wget -q -T 20 -O "$1" --post-data='' "$WEB/documents/$folder_id"; }
+# "ID<TAB>Type<TAB>VisibleName" per entry of a web UI listing (one JSON object per line
+# first, so the layout of the JSON does not matter).
+entries() {
+  tr -d '\n\r' < "$1" | sed 's/}[[:space:]]*,[[:space:]]*{/}\n{/g' | awk "$AWK_STR"'
+    { id = str($0, "ID"); if (id != "") print id "\t" str($0, "Type") "\t" str($0, "VisibleName") }'
+}
+
+tries=0
+until select_folder "$work/before.json"; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 6 ] || die "the web interface does not answer; turn on Settings > Storage > USB web interface"
+  sleep 3
+done
+entries "$work/before.json" | cut -f1 > "$work/before.ids"
+
+# multipart/form-data body by hand (BusyBox wget has no -F)
+b="rmimport$$x$(date +%s)"
+{
+  printf -- '--%s\r\n' "$b"
+  printf 'Content-Disposition: form-data; name="file"; filename="%s.%s"\r\n' "$name" "$ext"
+  printf 'Content-Type: %s\r\n\r\n' "$mime"
+  cat "$file"
+  printf '\r\n--%s--\r\n' "$b"
+} > "$work/body"
+
+# Sent as a hand-written HTTP request with nc: the web interface answers BusyBox wget's
+# --post-file request with HTTP 400 (the same body posted by curl works). BusyBox nc stops
+# at the end of its input, so its input (a FIFO) stays open until the response is in, or
+# until nc has gone (connection closed), at most 15 minutes.
+alive() { [ -r "/proc/$1/stat" ] && ! grep -q '^[0-9]* ([^)]*) Z' "/proc/$1/stat"; }
+mkfifo "$work/in"
+nc 10.11.99.1 80 < "$work/in" > "$work/resp" &
+ncpid=$!
+trap '' PIPE                                   # if nc is gone, a write fails instead
+exec 3> "$work/in"
+{
+  printf 'POST /upload HTTP/1.0\r\nHost: 10.11.99.1\r\nOrigin: http://10.11.99.1\r\n'
+  printf 'Referer: http://10.11.99.1/\r\nContent-Type: multipart/form-data; boundary=%s\r\n' "$b"
+  printf 'Content-Length: %s\r\n\r\n' "$(wc -c < "$work/body")"
+  cat "$work/body"
+} >&3 || true
+t=0
+while [ ! -s "$work/resp" ] && alive "$ncpid" && [ "$t" -lt 900 ]; do sleep 1; t=$((t + 1)); done
+sleep 1
+exec 3>&-
+kill "$ncpid" 2>/dev/null || true; wait "$ncpid" 2>/dev/null || true; ncpid=""
+status=$(head -n 1 "$work/resp" | cut -d ' ' -f 2)
+[ "$status" = 201 ] || die "upload of '$name' failed (HTTP ${status:-no response})"
+
+# Confirm by a new document id in the folder: the expected title for a PDF, otherwise
+# (EPUBs are titled by the book and converted first) the one new document there is.
+new="" end=$(( $(date +%s) + wait_s ))
+while [ -z "$new" ] && [ "$(date +%s)" -lt "$end" ]; do
+  sleep 2
+  select_folder "$work/after.json" || continue
+  entries "$work/after.json" | awk -F'\t' '$2 != "CollectionType"' |
+    grep -v -F -f "$work/before.ids" > "$work/added" || true
+  if [ "$ext" = pdf ]; then
+    new=$(N=$name awk -F'\t' '$3 == ENVIRON["N"] {print $3; exit}' "$work/added")
+  fi
+  if [ -z "$new" ] && [ "$(wc -l < "$work/added")" -eq 1 ]; then new=$(cut -f3 "$work/added"); fi
+done
+[ -n "$new" ] || die "'$name' was accepted but did not show up in $folder_label within ${wait_s}s"
+
+case $file in "$INBOX"/*) rm -f "$file" ;; esac
+echo "Sent '$new' to $folder_label"

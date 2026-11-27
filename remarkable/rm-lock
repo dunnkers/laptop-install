@@ -1,0 +1,62 @@
+#!/bin/sh
+# rm-lock: the upload lock on a reMarkable tablet (BusyBox sh), shared by everything that
+# uploads through the tablet's web interface: rm-import on the tablet (iPhone shortcut) and
+# send-to-remarkable on a Mac (which pipes this file to `sh -s`). The web interface has one
+# global "current folder", so only one upload may run at a time.
+#
+# It is a lease: the holder renews it at least every 15 s, and a lock that has not been
+# renewed for 60 s is abandoned (holder crashed, Mac lost its connection) and may be taken
+# over. /tmp clears on reboot.
+#
+# Usage:
+#   rm-lock acquire TOKEN [WAIT_S]   take the lock, waiting up to WAIT_S s (default 900);
+#                                    exit 0 = taken, 1 = still held by someone else
+#   rm-lock renew TOKEN              extend the lease; exit 1 if TOKEN no longer holds it
+#   rm-lock release TOKEN            give it up (only if TOKEN holds it)
+set -u
+
+L=/tmp/rm-upload.lock
+STALE=60
+
+cmd=${1:-}; tok=${2:-}
+[ -n "$cmd" ] && [ -n "$tok" ] || { echo "usage: rm-lock acquire|renew|release TOKEN" >&2; exit 2; }
+
+owner_of() { cat "$1/owner" 2>/dev/null || true; }
+# Seconds since the lock at $1 was last renewed (its owner file, or the directory itself
+# in the moment between mkdir and writing the owner file).
+age_of() {
+  m=$(stat -c %Y "$1/owner" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0)
+  echo $(( $(date +%s) - m ))
+}
+
+case $cmd in
+  acquire)
+    end=$(( $(date +%s) + ${3:-900} ))
+    while :; do
+      if mkdir "$L" 2>/dev/null; then echo "$tok" > "$L/owner"; exit 0; fi
+      if [ "$(age_of "$L")" -gt "$STALE" ]; then
+        # Break it atomically: of several contenders, only one can rename the directory.
+        # If the lock was renewed or replaced just before the rename, put it back.
+        seen=$(owner_of "$L")
+        mov="$L.stale.$$"
+        if mv "$L" "$mov" 2>/dev/null; then
+          if [ "$(owner_of "$mov")" = "$seen" ] && [ "$(age_of "$mov")" -gt "$STALE" ]; then
+            rm -rf "$mov"
+          elif [ ! -e "$L" ] && mv "$mov" "$L" 2>/dev/null; then
+            :
+          else
+            rm -rf "$mov"   # cannot restore; its holder notices when its renew fails
+          fi
+        fi
+        continue
+      fi
+      [ "$(date +%s)" -lt "$end" ] || exit 1
+      sleep 1
+    done ;;
+  renew)
+    [ "$(owner_of "$L")" = "$tok" ] && touch "$L/owner" ;;
+  release)
+    if [ "$(owner_of "$L")" = "$tok" ]; then rm -rf "$L"; fi
+    exit 0 ;;
+  *) echo "usage: rm-lock acquire|renew|release TOKEN" >&2; exit 2 ;;
+esac

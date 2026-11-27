@@ -14,6 +14,9 @@
 #                         get the title stored in the book itself (the tablet reads it)
 #     -c, --choose        pick the folder (and the title, for one PDF) in a dialog
 #     -l, --list-folders  print the tablet's folders (uuid, path) and exit
+#     --install-tablet-import
+#                         install remarkable/rm-import on the tablet (/home/root/bin) for
+#                         the iPhone share-sheet shortcut, create /home/root/inbox, and exit
 #     -h, --help
 #
 # Finding the tablet (first one that answers on port 22 and has a reMarkable library):
@@ -34,13 +37,24 @@ set -euo pipefail
 XOCHITL=/home/root/.local/share/remarkable/xochitl
 WEB_UI=10.11.99.1:80
 CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/send-to-remarkable
-LOCK=$CACHE_DIR/upload.lock   # one upload at a time: the web UI has one global "current folder"
+# This repo's checkout, found through symlinks (e.g. a link in ~/bin), for the files in
+# remarkable/.
+self=$0
+while [[ -L $self ]]; do
+  t=$(readlink "$self"); if [[ $t == /* ]]; then self=$t; else self=$(dirname "$self")/$t; fi
+done
+REPO_DIR=$(cd "$(dirname "$self")/.." && pwd)
+# One upload at a time, across this Mac and the tablet's own rm-import (iPhone shortcut):
+# the web UI has one global "current folder". The lock is a lease on the tablet, run by
+# remarkable/rm-lock (piped to the tablet's sh), renewed every 15 s while uploading.
+LOCK_SRC=$REPO_DIR/remarkable/rm-lock
+lock_token="mac:$$:$RANDOM"
 RM_USER=${REMARKABLE_USER:-root}
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10
           -o HostKeyAlias="${REMARKABLE_HOSTKEY_ALIAS:-remarkable-tablet}"
           -o StrictHostKeyChecking=accept-new -o CheckHostIP=no)
 
-folder="" title="" choose=0 list_only=0 gui=0 files=()
+folder="" title="" choose=0 list_only=0 install_import=0 gui=0 files=()
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
@@ -76,6 +90,7 @@ while [[ $# -gt 0 ]]; do
     -t|--title) title=${2:?--title needs a value}; shift 2 ;;
     -c|--choose) choose=1; shift ;;
     -l|--list-folders) list_only=1; shift ;;
+    --install-tablet-import) install_import=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; files+=("$@"); break ;;
     -*) usage >&2; exit 2 ;;
@@ -86,7 +101,11 @@ done
 # Any unexpected failure (set -e) still gets an alert when run from Finder.
 trap 'die "unexpected error at line $LINENO (run send-to-remarkable in Terminal for details)"' ERR
 
-if [[ $list_only -eq 0 ]]; then
+if [[ ($list_only -eq 1 || $install_import -eq 1) && ${#files[@]} -gt 0 ]]; then
+  die "--list-folders and --install-tablet-import take no files"
+fi
+if [[ $list_only -eq 0 && $install_import -eq 0 ]]; then
+  [[ -f $LOCK_SRC ]] || die "not found: $LOCK_SRC (incomplete laptop-install checkout?)"
   [[ ${#files[@]} -gt 0 ]] || { usage >&2; exit 2; }
   [[ -z $title || ${#files[@]} -eq 1 ]] || die "--title works with one file only"
   for f in "${files[@]}"; do
@@ -110,7 +129,15 @@ cleanup() {
     kill "$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
-  if [[ $have_lock -eq 1 ]]; then rm -rf "$LOCK"; fi
+  # Release the tablet lock (only if still ours) while the connection is still up, but
+  # never wait more than ~5 s on a half-dead connection: an unreleased lock expires on
+  # its own 60 s after the last renewal.
+  if [[ $have_lock -eq 1 && -S $ctl ]] && ssh -S "$ctl" -O check tablet >/dev/null 2>&1; then
+    rmlock release "$lock_token" >/dev/null 2>&1 &
+    p=$!
+    for s in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+    kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
+  fi
   for s in "$work"/c*; do
     [[ -S $s ]] && ssh -S "$s" -O exit tablet >/dev/null 2>&1 || true
   done
@@ -167,12 +194,27 @@ if [[ -z $host ]]; then
 fi
 
 tablet() { ssh -S "$ctl" tablet "$@"; }
+# remarkable/rm-lock, run by the tablet's sh: rmlock acquire|renew|release TOKEN [WAIT_S]
+rmlock() { tablet "sh -s $*" < "$LOCK_SRC"; }
 
 # Remember the tablet's own network addresses and the name that worked, for next time.
 addrs=$(tablet "ip -o addr show scope global" 2>/dev/null |
   awk '$3 ~ /^inet6?$/ {sub(/\/.*/, "", $4); if ($4 !~ /^10\.11\.99\./) print $4}') || addrs=""
 mkdir -p "$CACHE_DIR"
 { [[ -n $addrs ]] && printf '%s\n' "$addrs"; echo "$host"; } | awk '!seen[$0]++' > "$CACHE_DIR/host"
+
+# --- install the tablet-side importer (for the iPhone share-sheet shortcut) --------------
+if [[ $install_import -eq 1 ]]; then
+  for f in rm-lock rm-import; do
+    src=$REPO_DIR/remarkable/$f
+    [[ -f $src ]] || die "not found: $src"
+    tablet "mkdir -p /home/root/bin /home/root/inbox && cat > /home/root/bin/$f.new &&
+      chmod 755 /home/root/bin/$f.new && mv /home/root/bin/$f.new /home/root/bin/$f" < "$src"
+  done
+  n=$(tablet '/home/root/bin/rm-import --list | wc -l')
+  echo "installed rm-import and rm-lock in /home/root/bin on $host (sees $((n - 1)) folders)"
+  exit 0
+fi
 
 # --- folders ---------------------------------------------------------------------------
 # JSON parsing happens in JavaScript for Automation (built into macOS; the tablet has no
@@ -296,21 +338,20 @@ done
 web=http://127.0.0.1:$port
 
 # The web UI uploads into its "current folder", which listing a folder sets. That state
-# is global on the tablet, so hold a lock from here on: a second run (another file sent
-# from Finder meanwhile) waits instead of switching the folder under this upload.
-mkdir -p "$CACHE_DIR"
-waited=0
-until mkdir "$LOCK" 2>/dev/null; do
-  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
-  if [[ -n $owner ]] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
-  if [[ $waited -eq 0 ]]; then
-    echo "waiting for another send-to-remarkable run to finish…" >&2
-    if [[ $gui -eq 1 ]]; then notify "Waiting for another upload to finish…"; fi
-  fi
-  [[ $waited -lt 900 ]] || die "another send-to-remarkable run is still uploading (lock: $LOCK)"
-  sleep 1; waited=$((waited + 1))
-done
-have_lock=1; echo $$ > "$LOCK/pid"
+# is global on the tablet, so hold the tablet lock from here on: another upload (from
+# Finder or the iPhone meanwhile) waits instead of switching the folder under this one.
+# rm-lock exit codes: 0 taken, 1 held by someone else; anything else is an ssh failure.
+rc=0; rmlock acquire "$lock_token" 0 || rc=$?
+if [[ $rc -eq 1 ]]; then
+  echo "waiting for another upload to the tablet to finish…" >&2
+  if [[ $gui -eq 1 ]]; then notify "Waiting for another upload to finish…"; fi
+  rc=0; rmlock acquire "$lock_token" 900 || rc=$?
+fi
+[[ $rc -ne 1 ]] || die "another upload to the tablet is still running"
+[[ $rc -eq 0 ]] || die "could not take the upload lock on the tablet (exit $rc)"
+have_lock=1
+# Renew the lease while this run uploads (a long multi-file run included); cleanup stops it.
+( while sleep 15; do rmlock renew "$lock_token" >/dev/null 2>&1 || exit 0; done ) &
 
 select_folder() { curl -sf -m 20 -X POST "$web/documents/$folder_id" -o "$1"; }
 # Retry briefly: the web interface needs some seconds after the tablet wakes or its UI restarts.

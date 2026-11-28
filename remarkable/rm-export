@@ -11,7 +11,8 @@
 #   rm-export --get DOCUMENT       render DOCUMENT to /home/root/outbox/o.XXXXXX/<Name>.pdf
 #                                  and print that path (no trailing newline)
 #       DOCUMENT: name, full path ("Work › Notes") or uuid, or "b64:" + its base64
-#   rm-export --done PATH          remove an exported PDF (and its o.* directory)
+#   rm-export --done PATH          remove an exported PDF (its o.* directory); PATH may be
+#                                  "b64:" + its base64 (spaces and quotes survive that)
 # Exports older than a day are removed by the next --get.
 #
 # iPhone shortcut (Shortcuts app; ShellFish actions, server = the tablet; host
@@ -21,9 +22,11 @@
 #   3. Repeat with Each (Chosen Item):
 #        a. Encode (Repeat Item) with base64, Line Breaks: None        -> Doc
 #        b. ShellFish "Run Command":  /home/root/bin/rm-export --get b64:<Doc>  -> Path
-#        c. ShellFish "Download" <Path> from the tablet
-#        d. ShellFish "Run Command":  /home/root/bin/rm-export --done <Path>
-#      (the Repeat collects the output of c)
+#        c. ShellFish "Download File" <Path> from the tablet
+#        d. Encode (Path) with base64, Line Breaks: None                  -> Done
+#        e. ShellFish "Run Command":  /home/root/bin/rm-export --done b64:<Done>
+#           (Fail on Error off: cleanup must not stop the shortcut)
+#        f. Get Variable (output of c), so the Repeat collects the PDFs
 #   4. Share (Repeat Results), or Save File to a Files folder, or Quick Look
 #
 # Installed with rm-import into /home/root/bin by `send-to-remarkable
@@ -85,12 +88,18 @@ case ${1:-} in
   --list-ids) list_docs; exit 0 ;;
   --get) doc=${2:-}; [ -n "$doc" ] || die "--get needs a document" ;;
   --done)
-    p=$(printf '%s' "${2:-}" | tr -d '\r\n')   # Shortcuts may add a line break
+    # The export's o.* directory is removed whole. The path may come base64-encoded
+    # ("b64:..."; ShellFish's Run Command passes it unquoted, so a name with spaces or
+    # quotes would otherwise be split by the shell) or as several words (joined again).
+    shift; p=$*
     case $p in
-      "$OUTBOX"/o.*/*.pdf) case $p in */../*|*/./*) die "not an export: $p" ;; esac ;;
-      *) die "not an export: $p" ;;
+      b64:*) p=$(printf '%s' "${p#b64:}" | tr -d ' \t\r\n' | base64 -d 2>/dev/null) ||
+               die "bad base64 path" ;;
     esac
-    rm -f "$p"; rmdir "${p%/*}" 2>/dev/null || true; exit 0 ;;
+    p=$(printf '%s' "$p" | tr -d '\r\n')   # Shortcuts may add a line break
+    d=$(printf '%s\n' "$p" | sed -n "s|^\($OUTBOX/o\.[A-Za-z0-9]\{6\}\)\(/.*\)\{0,1\}\$|\\1|p")
+    [ -n "$d" ] && [ -d "$d" ] || die "not an export: $p"
+    rm -rf "$d"; exit 0 ;;
   ""|-h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
   *) die "unknown option: $1 (see --help)" ;;
 esac

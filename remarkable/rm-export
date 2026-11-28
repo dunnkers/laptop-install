@@ -41,6 +41,8 @@ OUTBOX=${RM_OUTBOX:-/home/root/outbox}   # on /home: /tmp is small RAM storage
 SEP=" › "
 
 die() { echo "Error: $*" >&2; exit 1; }
+# list_docs runs in a pipeline, where a failing cd would only give an empty list.
+need_lib() { [ -d "$XOCHITL" ] || die "no reMarkable library at $XOCHITL"; }
 
 # awk function: value of "key": "..." in a one-line JSON object (handles \" and \\).
 AWK_STR='
@@ -50,6 +52,13 @@ AWK_STR='
     sub("^\"" key "\"[ \t]*:[ \t]*\"", "", v); sub("\"$", "", v)
     gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
     return v
+  }
+  # number value of "key": a JSON string ("1732...") or a bare number (1732...), else 0.
+  function num(s, key,   v) {
+    v = str(s, key); if (v != "") return v + 0
+    if (!match(s, "\"" key "\"[ \t]*:[ \t]*[0-9]+")) return 0
+    v = substr(s, RSTART, RLENGTH); sub(/.*:[ \t]*/, "", v)
+    return v + 0
   }'
 
 # "uuid<TAB>path" for every document not in the trash, most recently changed first.
@@ -72,7 +81,7 @@ list_docs() {
       id = $1; j = $2
       name[id] = str(j, "visibleName"); par[id] = str(j, "parent")
       gone[id] = (j ~ /"deleted"[ \t]*:[ \t]*true/ || par[id] == "trash")
-      if (j ~ /"type"[ \t]*:[ \t]*"DocumentType"/) { doc[id] = 1; lm[id] = str(j, "lastModified") + 0 }
+      if (j ~ /"type"[ \t]*:[ \t]*"DocumentType"/) { doc[id] = 1; lm[id] = num(j, "lastModified") }
     }
     END {
       for (id in doc) { p[id] = path(id, 0); if (p[id] != "") n[p[id]]++ }
@@ -80,13 +89,13 @@ list_docs() {
         label = p[id]; if (n[label] > 1) label = label " [" substr(id, 1, 8) "]"
         printf "%.0f\t%s\t%s\n", lm[id], id, label
       }
-    }' | sort -t "$(printf '\t')" -k1,1nr | cut -f2-
+    }' | sort -t "$(printf '\t')" -k1,1nr -k3 | cut -f2-   # ties (e.g. a batch import): by path
 }
 
 case ${1:-} in
-  --list) list_docs | cut -f2; exit 0 ;;
-  --list-ids) list_docs; exit 0 ;;
-  --get) doc=${2:-}; [ -n "$doc" ] || die "--get needs a document" ;;
+  --list) need_lib; list_docs | cut -f2; exit 0 ;;
+  --list-ids) need_lib; list_docs; exit 0 ;;
+  --get) doc=${2:-}; [ -n "$doc" ] || die "--get needs a document"; need_lib ;;
   --done)
     # The export's o.* directory is removed whole. The path may come base64-encoded
     # ("b64:..."; ShellFish's Run Command passes it unquoted, so a name with spaces or
@@ -115,21 +124,25 @@ all=$(list_docs)
 m=$(printf '%s\n' "$all" | Q=$doc awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q')
 if [ -z "$m" ]; then
   m=$(printf '%s\n' "$all" | Q=$doc awk -F'\t' -v sep="$SEP" 'BEGIN {q = ENVIRON["Q"]}
-    {n = split($2, p, sep); sub(/ \[[^]]*\]$/, "", p[n]); if (p[n] == q) print}')
+    {n = split($2, p, sep); t = " [" substr($1, 1, 8) "]"; k = length(p[n]) - length(t)
+     if (k > 0 && substr(p[n], k + 1) == t) p[n] = substr(p[n], 1, k)
+     if (p[n] == q) print}')
 fi
 [ -n "$m" ] || die "no document '$doc' on the tablet"
 [ "$(printf '%s\n' "$m" | wc -l)" -eq 1 ] || die "document name '$doc' is ambiguous; use its full path"
 id=$(printf '%s' "$m" | cut -f1)
 label=$(printf '%s' "$m" | cut -f2)
 
-# File name: the document's own name, without the [uuid] of duplicates; no '/' or ':'.
+# File name: the document's own name, without the " [uuid prefix]" of duplicates (only
+# that exact tag: "Paper [2024]" stays whole); no '/' or ':', no leading dots.
 name=${label##*"$SEP"}
-name=$(printf '%s' "$name" | sed 's/ \[[^]]*\]$//; s/^\.*//' | tr -d '\r\n' | tr '/:' '--')
+name=${name%" [$(printf '%s' "$id" | cut -c1-8)]"}
+name=$(printf '%s' "$name" | sed 's/^\.*//' | tr -d '\r\n' | tr '/:' '--')
 [ -n "$name" ] || name=$id
 
 mkdir -p "$OUTBOX"
 # Tidy up exports nobody fetched (older than a day).
-find "$OUTBOX" -maxdepth 1 -type d -name 'o.*' -mtime +1 -exec rm -rf {} \; 2>/dev/null || true
+find "$OUTBOX" -maxdepth 1 -type d -name 'o.*' -mtime +0 -exec rm -rf {} \; 2>/dev/null || true
 dir=$(mktemp -d "$OUTBOX/o.XXXXXX")   # BusyBox mktemp fills exactly six X's
 out="$dir/$name.pdf"
 

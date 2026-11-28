@@ -99,7 +99,7 @@ rm_connect() {
 
   # Remember the tablet's own network addresses and the name that worked, for next time.
   local addrs
-  addrs=$(tablet "ip -o addr show scope global" 2>/dev/null |
+  addrs=$(tablet "ip -o addr show scope global" </dev/null 2>/dev/null |
     awk '$3 ~ /^inet6?$/ {sub(/\/.*/, "", $4); if ($4 !~ /^10\.11\.99\./) print $4}') || addrs=""
   mkdir -p "$CACHE_DIR"
   { [[ -n $addrs ]] && printf '%s\n' "$addrs"; echo "$host"; } | awk '!seen[$0]++' > "$CACHE_DIR/host"
@@ -224,13 +224,17 @@ jxa() { osascript -l JavaScript -e "$RM_JXA" "$@"; }
 
 # rm_resolve TSV QUERY KIND [HINT]: sets $match to the one "uuid<TAB>path" line in TSV
 # (from jxa folders or documents) matching QUERY by uuid, full path, or else by the last
-# path component (without the [uuid] added to duplicates). (A variable, not output: die in a $(...) subshell would not exit.)
+# path component (without the " [uuid prefix]" added to duplicates: only that exact tag,
+# so a name of its own like "Paper [2024]" stays whole). A variable, not output: die in a
+# $(...) subshell would not exit.
 rm_resolve() {
   # The query goes in via the environment: `awk -v` would mangle backslashes in it.
   match=$(Q=$2 awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q' "$1")
   if [[ -z $match ]]; then
     match=$(Q=$2 awk -F'\t' 'BEGIN {q = ENVIRON["Q"]}
-      {n = split($2, p, " › "); sub(/ \[[^]]*\]$/, "", p[n]); if (p[n] == q) print}' "$1")
+      {n = split($2, p, " › "); t = " [" substr($1, 1, 8) "]"; k = length(p[n]) - length(t)
+       if (k > 0 && substr(p[n], k + 1) == t) p[n] = substr(p[n], 1, k)
+       if (p[n] == q) print}' "$1")
   fi
   [[ -n $match ]] || die "no $3 '$2' on the tablet${4:+ ($4)}"
   [[ $(printf '%s\n' "$match" | wc -l | tr -d ' ') -eq 1 ]] ||

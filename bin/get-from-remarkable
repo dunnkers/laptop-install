@@ -61,7 +61,7 @@ rm_connect
 rm_read_meta "$work/meta.txt"
 jxa documents "$work/meta.txt" > "$work/docs.tsv"
 
-if [[ $list_only -eq 1 ]]; then cat "$work/docs.tsv"; exit 0; fi
+if [[ $list_only -eq 1 ]]; then sed "/^$/d" "$work/docs.tsv"; exit 0; fi
 
 # --- which documents -------------------------------------------------------------------
 picked=()   # "uuid<TAB>path" lines
@@ -71,7 +71,7 @@ for d in ${docs[@]+"${docs[@]}"}; do
 done
 if [[ $choose -eq 1 ]]; then
   labels=()
-  while IFS=$'\t' read -r _ p; do labels+=("$p"); done < "$work/docs.tsv"
+  while IFS=$'\t' read -r _ p; do [[ -z $p ]] || labels+=("$p"); done < "$work/docs.tsv"
   [[ ${#labels[@]} -gt 0 ]] || die "the tablet has no documents"
   # One label per line back: choose from list returns a list, joined here with linefeeds.
   osascript - "${labels[@]}" > "$work/chosen.txt" 2>"$work/osa.err" <<'OSA' || dialog_failed
@@ -105,9 +105,11 @@ fetch_pdf() {   # uuid outfile
   done
   return 1
 }
-# Wait for the web interface (it needs some seconds after the tablet wakes).
+# Wait for the web interface (it needs some seconds after the tablet wakes). Ask for its
+# start page: listing a folder (POST /documents/...) would change the web UI's global
+# "current folder" under an upload running at the same time.
 for try in 1 2 3 4 5 6; do
-  curl -sf -m 20 -X POST "$web/documents/" -o /dev/null && break
+  curl -sf -m 20 "$web/" -o /dev/null && break
   [[ $try -eq 6 ]] &&
     die "the tablet's web interface does not answer; turn on Settings > Storage > USB web interface"
   sleep 3
@@ -119,23 +121,34 @@ if [[ $gui -eq 1 ]]; then
   else notify "Downloading $n documents…"; fi
 fi
 
-saved=()
+saved=() failed=() reason=""
 for line in "${picked[@]}"; do
   id=${line%%$'\t'*} label=${line#*$'\t'}
   name=${label##* › }
-  name=${name% \[*\]}   # the [uuid] lib adds to duplicate names; " 2" is added instead
-  # File-name safe: no '/' or ':' (Finder shows ':' as '/'), no leading dot.
-  name=${name//\//-}; name=${name//:/-}; name=${name#.}
+  name=${name% \[${id:0:8}\]}   # the [uuid] lib adds to duplicate names; " 2" is added instead
+  # File-name safe: no '/' or ':' (Finder shows ':' as '/'), no leading dots.
+  name=${name//\//-}; name=${name//:/-}
+  while [[ $name == .* ]]; do name=${name#.}; done
   [[ -n $name ]] || name=$id
   dest="$out_dir/$name.pdf" k=2
   while [[ -e $dest ]]; do dest="$out_dir/$name $k.pdf"; k=$((k + 1)); done
-  fetch_pdf "$id" "$work/dl.pdf" ||
-    die "could not download '$label' (HTTP error or not a PDF: $(head -c 200 "$work/dl.pdf" 2>/dev/null | tr -cd '[:print:]'))"
+  # One document that does not render must not stop the others.
+  if ! fetch_pdf "$id" "$work/dl.pdf"; then
+    reason="HTTP error or not a PDF: $(head -c 200 "$work/dl.pdf" 2>/dev/null | tr -cd '[:print:]')"
+    echo "$RM_CMD: could not download '$label' ($reason)" >&2
+    failed+=("$label")
+    continue
+  fi
   mv "$work/dl.pdf" "$dest"
   echo "saved: $label -> $dest"
   saved+=("$dest")
 done
 
-if [[ $reveal -eq 1 ]]; then open -R "${saved[@]}" 2>/dev/null || true; fi
+ns=${#saved[@]}
+if [[ $reveal -eq 1 && $ns -gt 0 ]]; then open -R "${saved[@]}" 2>/dev/null || true; fi
+if [[ ${#failed[@]} -gt 0 ]]; then
+  list=$(printf "'%s', " "${failed[@]}"); list=${list%, }
+  die "saved $ns of $n to $(basename "$out_dir"); could not download $list ($reason)"
+fi
 if [[ $n -eq 1 ]]; then info "Saved '$(basename "${saved[0]}")' to $(basename "$out_dir")"
 else info "Saved $n documents to $(basename "$out_dir")"; fi

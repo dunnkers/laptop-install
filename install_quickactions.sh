@@ -236,7 +236,7 @@ case "${REPO_DIR}" in
 	*[\"\$\`\\]*)
 		# The path is pasted into the generated zsh script; these characters would break
 		# the quoting (or run as code).
-		echo "✗ 'Send to reMarkable' skipped: the repo path contains \", \$, \` or \\: ${REPO_DIR}" >&2 ;;
+		echo "✗ reMarkable Quick Actions skipped: the repo path contains \", \$, \` or \\: ${REPO_DIR}" >&2 ;;
 	*)
 		read -r -d '' REMARKABLE_SCRIPT <<SCRIPT || true
 s="${REPO_DIR}/bin/send-to-remarkable"
@@ -247,7 +247,20 @@ fi
 "\$s" --choose "\$@" || true
 SCRIPT
 		install_quick_action_service "Send to reMarkable" "${REMARKABLE_SCRIPT}" \
-			"com.adobe.pdf org.idpf.epub-container" ;;
+			"com.adobe.pdf org.idpf.epub-container"
+
+		# "Get from reMarkable": on a folder; asks which documents (newest first) and saves
+		# them there as PDFs with the handwriting rendered in. See bin/get-from-remarkable.
+		read -r -d '' REMARKABLE_GET_SCRIPT <<SCRIPT || true
+s="${REPO_DIR}/bin/get-from-remarkable"
+if [[ ! -x "\$s" ]]; then
+  osascript -e 'on run argv' -e 'display alert "Get from reMarkable" message ("Not found: " & item 1 of argv & ". Re-run install_quickactions.sh from the laptop-install repo.") as critical' -e 'end run' "\$s"
+  exit 0
+fi
+"\$s" --choose --reveal --output "\$1" || true
+SCRIPT
+		install_quick_action_service "Get from reMarkable" "${REMARKABLE_GET_SCRIPT}" \
+			"public.folder" ;;
 esac
 
 # Remove the superseded Quick Actions.

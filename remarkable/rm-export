@@ -1,0 +1,143 @@
+#!/bin/sh
+# rm-export: runs ON a reMarkable tablet (BusyBox sh). Exports a document or notebook as
+# a PDF with the handwriting and highlights in it, rendered by the tablet itself through
+# its web interface (the "USB web interface" on 10.11.99.1:80, there even without a
+# cable), into an outbox from which an iPhone shortcut downloads it. The counterpart of
+# rm-import, and of get-from-remarkable on a Mac.
+#
+# Usage:
+#   rm-export --list               every document's path, most recently changed first
+#   rm-export --list-ids           "uuid<TAB>path" per document, same order
+#   rm-export --get DOCUMENT       render DOCUMENT to /home/root/outbox/o.XXXXXX/<Name>.pdf
+#                                  and print that path (no trailing newline)
+#       DOCUMENT: name, full path ("Work › Notes") or uuid, or "b64:" + its base64
+#   rm-export --done PATH          remove an exported PDF (and its o.* directory)
+# Exports older than a day are removed by the next --get.
+#
+# iPhone shortcut (Shortcuts app; ShellFish actions, server = the tablet; host
+# imx8mm-ferrari.local, the Paper Pro's mDNS name):
+#   1. ShellFish "Run Command":  /home/root/bin/rm-export --list
+#   2. Split Text (output of 1) by New Lines; Choose from List, Select Multiple on
+#   3. Repeat with Each (Chosen Item):
+#        a. Encode (Repeat Item) with base64, Line Breaks: None        -> Doc
+#        b. ShellFish "Run Command":  /home/root/bin/rm-export --get b64:<Doc>  -> Path
+#        c. ShellFish "Download" <Path> from the tablet
+#        d. ShellFish "Run Command":  /home/root/bin/rm-export --done <Path>
+#      (the Repeat collects the output of c)
+#   4. Share (Repeat Results), or Save File to a Files folder, or Quick Look
+#
+# Installed with rm-import into /home/root/bin by `send-to-remarkable
+# --install-tablet-import` (laptop-install repo). Needs the tablet's "USB web interface"
+# setting on. No upload lock is needed: downloading does not change the web interface's
+# current folder.
+set -eu
+
+XOCHITL=${RM_XOCHITL:-/home/root/.local/share/remarkable/xochitl}
+WEB=${RM_WEB:-http://10.11.99.1}
+OUTBOX=${RM_OUTBOX:-/home/root/outbox}   # on /home: /tmp is small RAM storage
+SEP=" › "
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# awk function: value of "key": "..." in a one-line JSON object (handles \" and \\).
+AWK_STR='
+  function str(s, key,   v) {
+    if (!match(s, "\"" key "\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\"")) return ""
+    v = substr(s, RSTART, RLENGTH)
+    sub("^\"" key "\"[ \t]*:[ \t]*\"", "", v); sub("\"$", "", v)
+    gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
+    return v
+  }'
+
+# "uuid<TAB>path" for every document not in the trash, most recently changed first.
+# Same-named documents in one place get a uuid suffix, so each label stays unique.
+list_docs() {
+  (
+    cd "$XOCHITL"
+    for f in *.metadata; do
+      [ -f "$f" ] || continue
+      printf '%s\t' "${f%.metadata}"; tr -d '\n\r' < "$f"; echo
+    done
+  ) | awk -F'\t' -v sep="$SEP" "$AWK_STR"'
+    function path(id, depth,   up) {
+      if (!(id in name) || depth > 50 || gone[id]) return ""
+      if (par[id] == "") return name[id]
+      up = path(par[id], depth + 1)
+      return up == "" ? "" : up sep name[id]
+    }
+    {
+      id = $1; j = $2
+      name[id] = str(j, "visibleName"); par[id] = str(j, "parent")
+      gone[id] = (j ~ /"deleted"[ \t]*:[ \t]*true/ || par[id] == "trash")
+      if (j ~ /"type"[ \t]*:[ \t]*"DocumentType"/) { doc[id] = 1; lm[id] = str(j, "lastModified") + 0 }
+    }
+    END {
+      for (id in doc) { p[id] = path(id, 0); if (p[id] != "") n[p[id]]++ }
+      for (id in doc) if (p[id] != "") {
+        label = p[id]; if (n[label] > 1) label = label " [" substr(id, 1, 8) "]"
+        printf "%.0f\t%s\t%s\n", lm[id], id, label
+      }
+    }' | sort -t "$(printf '\t')" -k1,1nr | cut -f2-
+}
+
+case ${1:-} in
+  --list) list_docs | cut -f2; exit 0 ;;
+  --list-ids) list_docs; exit 0 ;;
+  --get) doc=${2:-}; [ -n "$doc" ] || die "--get needs a document" ;;
+  --done)
+    p=$(printf '%s' "${2:-}" | tr -d '\r\n')   # Shortcuts may add a line break
+    case $p in
+      "$OUTBOX"/o.*/*.pdf) case $p in */../*|*/./*) die "not an export: $p" ;; esac ;;
+      *) die "not an export: $p" ;;
+    esac
+    rm -f "$p"; rmdir "${p%/*}" 2>/dev/null || true; exit 0 ;;
+  ""|-h|--help) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+  *) die "unknown option: $1 (see --help)" ;;
+esac
+
+case $doc in
+  # Shortcuts' Base64 Encode may wrap lines; drop all whitespace before decoding.
+  b64:*) doc=$(printf '%s' "${doc#b64:}" | tr -d ' \t\r\n' | base64 -d 2>/dev/null) ||
+           die "bad base64 document name" ;;
+esac
+
+# --- which document: exact uuid or full path first, then the last path component ------
+all=$(list_docs)
+m=$(printf '%s\n' "$all" | Q=$doc awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q')
+if [ -z "$m" ]; then
+  m=$(printf '%s\n' "$all" | Q=$doc awk -F'\t' -v sep="$SEP" 'BEGIN {q = ENVIRON["Q"]}
+    {n = split($2, p, sep); sub(/ \[[^]]*\]$/, "", p[n]); if (p[n] == q) print}')
+fi
+[ -n "$m" ] || die "no document '$doc' on the tablet"
+[ "$(printf '%s\n' "$m" | wc -l)" -eq 1 ] || die "document name '$doc' is ambiguous; use its full path"
+id=$(printf '%s' "$m" | cut -f1)
+label=$(printf '%s' "$m" | cut -f2)
+
+# File name: the document's own name, without the [uuid] of duplicates; no '/' or ':'.
+name=${label##*"$SEP"}
+name=$(printf '%s' "$name" | sed 's/ \[[^]]*\]$//; s/^\.*//' | tr -d '\r\n' | tr '/:' '--')
+[ -n "$name" ] || name=$id
+
+mkdir -p "$OUTBOX"
+# Tidy up exports nobody fetched (older than a day).
+find "$OUTBOX" -maxdepth 1 -type d -name 'o.*' -mtime +1 -exec rm -rf {} \; 2>/dev/null || true
+dir=$(mktemp -d "$OUTBOX/o.XXXXXX")   # BusyBox mktemp fills exactly six X's
+out="$dir/$name.pdf"
+
+# The tablet renders the PDF on request (about a second per notebook page). Firmware
+# versions differ in the path the web UI uses for it, so try both; accept only a PDF.
+# Retry while the web interface wakes up (some seconds after the tablet does).
+ok=0 tries=0
+while [ "$ok" -eq 0 ] && [ "$tries" -lt 6 ]; do
+  for path in pdf placeholder; do
+    if wget -q -T 1800 -O "$out" "$WEB/download/$id/$path" 2>/dev/null &&
+       [ "$(dd if="$out" bs=4 count=1 2>/dev/null)" = "%PDF" ]; then ok=1; break; fi
+  done
+  if [ "$ok" -eq 0 ]; then tries=$((tries + 1)); if [ "$tries" -lt 6 ]; then sleep 3; fi; fi
+done
+if [ "$ok" -eq 0 ]; then
+  rm -rf "$dir"
+  die "could not export '$label' (is Settings > Storage > USB web interface on?)"
+fi
+# No trailing newline: Shortcuts passes this output on as the Download path.
+printf '%s' "$out"

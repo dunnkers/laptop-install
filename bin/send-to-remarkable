@@ -15,8 +15,9 @@
 #     -c, --choose        pick the folder (and the title, for one PDF) in a dialog
 #     -l, --list-folders  print the tablet's folders (uuid, path) and exit
 #     --install-tablet-import
-#                         install remarkable/rm-import on the tablet (/home/root/bin) for
-#                         the iPhone share-sheet shortcut, create /home/root/inbox, and exit
+#                         install remarkable/rm-import and rm-export on the tablet
+#                         (/home/root/bin) for the iPhone shortcuts, create
+#                         /home/root/inbox and /home/root/outbox, and exit
 #     -h, --help
 #
 # Finding the tablet (first one that answers on port 22 and has a reMarkable library):
@@ -34,9 +35,7 @@
 # ~/.ssh/config or an agent; "USB web interface" enabled in the tablet's Storage settings.
 set -euo pipefail
 
-XOCHITL=/home/root/.local/share/remarkable/xochitl
-WEB_UI=10.11.99.1:80
-CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/send-to-remarkable
+RM_TITLE="Send to reMarkable" RM_CMD=send-to-remarkable
 # This repo's checkout, found through symlinks (e.g. a link in ~/bin), for the files in
 # remarkable/.
 self=$0
@@ -49,40 +48,10 @@ REPO_DIR=$(cd "$(dirname "$self")/.." && pwd)
 # remarkable/rm-lock (piped to the tablet's sh), renewed every 15 s while uploading.
 LOCK_SRC=$REPO_DIR/remarkable/rm-lock
 lock_token="mac:$$:$RANDOM"
-RM_USER=${REMARKABLE_USER:-root}
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10
-          -o HostKeyAlias="${REMARKABLE_HOSTKEY_ALIAS:-remarkable-tablet}"
-          -o StrictHostKeyChecking=accept-new -o CheckHostIP=no)
 
 folder="" title="" choose=0 list_only=0 install_import=0 gui=0 files=()
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
-
-# Report to the terminal, or with a notification/alert when run from Finder (--choose
-# without a terminal).
-notify() {
-  osascript - "$*" >/dev/null 2>&1 <<'OSA' || true
-on run argv
-  display notification (item 1 of argv) with title "Send to reMarkable"
-end run
-OSA
-}
-info() {
-  echo "$*"
-  if [[ $gui -eq 1 ]]; then notify "$*"; fi
-}
-die() {
-  trap - ERR
-  echo "send-to-remarkable: $*" >&2
-  if [[ $gui -eq 1 ]]; then
-    osascript - "$*" >/dev/null 2>&1 <<'OSA' || true
-on run argv
-  display alert "Send to reMarkable" message (item 1 of argv) as critical
-end run
-OSA
-  fi
-  exit 1
-}
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -98,6 +67,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $choose -eq 1 && ! -t 0 ]] && gui=1
+# shellcheck source=lib/remarkable.sh
+source "$REPO_DIR/lib/remarkable.sh"
 # Any unexpected failure (set -e) still gets an alert when run from Finder.
 trap 'die "unexpected error at line $LINENO (run send-to-remarkable in Terminal for details)"' ERR
 
@@ -117,173 +88,41 @@ if [[ $list_only -eq 0 && $install_import -eq 0 ]]; then
   done
 fi
 
-# Short path under /tmp: the ssh control socket path must stay under 104 bytes.
-work=$(mktemp -d /tmp/s2rm.XXXXXX)
-ctl="" probe_pids=() have_lock=0
-cleanup() {
+have_lock=0
+# Release the tablet lock (only if still ours) while the connection is still up, but
+# never wait more than ~5 s on a half-dead connection: an unreleased lock expires on its
+# own 60 s after the last renewal.
+rm_cleanup_hook() {
   local p s
-  # Stop probes still connecting. `jobs -pr` lists only children bash knows are still
-  # running, so a finished probe's PID (possibly reused by another process) is never
-  # signalled; `wait` reaps them quietly (no "Terminated" job notice).
-  for p in $(jobs -pr); do
-    kill "$p" 2>/dev/null || true
-    wait "$p" 2>/dev/null || true
-  done
-  # Release the tablet lock (only if still ours) while the connection is still up, but
-  # never wait more than ~5 s on a half-dead connection: an unreleased lock expires on
-  # its own 60 s after the last renewal.
   if [[ $have_lock -eq 1 && -S $ctl ]] && ssh -S "$ctl" -O check tablet >/dev/null 2>&1; then
     rmlock release "$lock_token" >/dev/null 2>&1 &
     p=$!
     for s in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
     kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true
   fi
-  for s in "$work"/c*; do
-    [[ -S $s ]] && ssh -S "$s" -O exit tablet >/dev/null 2>&1 || true
-  done
-  rm -rf "$work"
 }
-trap cleanup EXIT
-
-# --- find the tablet -------------------------------------------------------------------
-host=""
-candidates() {
-  if [[ -n ${REMARKABLE_HOST:-} ]]; then echo "$REMARKABLE_HOST"; return; fi
-  [[ -s $CACHE_DIR/host ]] && cat "$CACHE_DIR/host"
-  echo 10.11.99.1
-  for h in ${REMARKABLE_HOSTS:-}; do echo "$h"; done
-  echo imx8mm-ferrari.local
-  echo remarkable.local
-}
-# Probe every candidate at once and keep the first that answers, so an address this Mac
-# cannot reach (old address, or the tablet's IPv4 on an IPv6-only iPhone hotspot, which a
-# .local name also resolves to) never costs a timeout. Each probe opens a master SSH
-# connection (ControlPersist backgrounds it), reused afterwards for every command and the
-# tunnel; ControlPersist=120 makes an orphaned master (script killed) exit on its own.
-# The probe is ssh itself: `nc` needs ~5 s to resolve a .local name, `ssh -f -N` 3-6 s.
-hosts=()
-while read -r h; do hosts+=("$h"); done < <(candidates | awk 'NF && !seen[$0]++')
-for i in "${!hosts[@]}"; do
-  ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -o ControlPersist=120 -S "$work/c$i" \
-    "$RM_USER@${hosts[$i]}" "test -d $XOCHITL" </dev/null >/dev/null 2>"$work/e$i" &
-  probe_pids[$i]=$!
-done
-deadline=$((SECONDS + 20))   # generous: mDNS lookups alone can take 5 s on a busy hotspot
-while [[ -z $host && $SECONDS -lt $deadline ]]; do
-  running=0
-  for i in "${!hosts[@]}"; do
-    p=${probe_pids[$i]}
-    [[ -n $p ]] || continue
-    if kill -0 "$p" 2>/dev/null; then running=1; continue; fi
-    probe_pids[$i]=""
-    if wait "$p" 2>/dev/null; then host=${hosts[$i]}; ctl="$work/c$i"; break; fi
-  done
-  [[ -n $host || $running -eq 1 ]] || break
-  [[ -n $host ]] || sleep 0.1
-done
-if [[ -z $host ]]; then
-  # Say why when it is not just "unreachable": a changed host key (tablet reset) or a
-  # refused key looks very different from a sleeping tablet.
-  errs=$(cat "$work"/e* 2>/dev/null || true)
-  if grep -q "HOST IDENTIFICATION HAS CHANGED\|Host key verification failed" <<<"$errs"; then
-    die "the tablet's SSH host key changed (after a reset?). If you trust it: ssh-keygen -R ${REMARKABLE_HOSTKEY_ALIAS:-remarkable-tablet}"
-  elif grep -q "Permission denied" <<<"$errs"; then
-    die "the tablet refused the SSH key (is your key agent unlocked, and the key in the tablet's authorized_keys?)"
-  fi
-  die "reMarkable not found (tried: ${hosts[*]}). Is it awake, on the same network or USB, with SSH enabled?"
-fi
-
-tablet() { ssh -S "$ctl" tablet "$@"; }
+rm_connect
 # remarkable/rm-lock, run by the tablet's sh: rmlock acquire|renew|release TOKEN [WAIT_S]
 rmlock() { tablet "sh -s $*" < "$LOCK_SRC"; }
 
-# Remember the tablet's own network addresses and the name that worked, for next time.
-addrs=$(tablet "ip -o addr show scope global" 2>/dev/null |
-  awk '$3 ~ /^inet6?$/ {sub(/\/.*/, "", $4); if ($4 !~ /^10\.11\.99\./) print $4}') || addrs=""
-mkdir -p "$CACHE_DIR"
-{ [[ -n $addrs ]] && printf '%s\n' "$addrs"; echo "$host"; } | awk '!seen[$0]++' > "$CACHE_DIR/host"
-
 # --- install the tablet-side importer (for the iPhone share-sheet shortcut) --------------
 if [[ $install_import -eq 1 ]]; then
-  for f in rm-lock rm-import; do
+  for f in rm-lock rm-import rm-export; do
     src=$REPO_DIR/remarkable/$f
     [[ -f $src ]] || die "not found: $src"
-    tablet "mkdir -p /home/root/bin /home/root/inbox && cat > /home/root/bin/$f.new &&
+    tablet "mkdir -p /home/root/bin /home/root/inbox /home/root/outbox && cat > /home/root/bin/$f.new &&
       chmod 755 /home/root/bin/$f.new && mv /home/root/bin/$f.new /home/root/bin/$f" < "$src"
   done
   n=$(tablet '/home/root/bin/rm-import --list | wc -l')
-  echo "installed rm-import and rm-lock in /home/root/bin on $host (sees $((n - 1)) folders)"
+  echo "installed rm-import, rm-export and rm-lock in /home/root/bin on $host (sees $((n - 1)) folders)"
   exit 0
 fi
 
 # --- folders ---------------------------------------------------------------------------
-# JSON parsing happens in JavaScript for Automation (built into macOS; the tablet has no
-# python, and /usr/bin/python3 needs the Xcode tools).
-read -r -d '' JXA <<'JS' || true
-ObjC.import('Foundation');
-function readFile(p) {
-  return $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null).js;
-}
-function run(argv) {
-  var mode = argv[0], text = readFile(argv[1]);
-  if (mode === 'folders') {           // lines "uuid<TAB>metadata json" -> "uuid<TAB>path"
-    var meta = {};
-    text.split('\n').forEach(function (line) {
-      var i = line.indexOf('\t');
-      if (i < 0) return;
-      try { meta[line.slice(0, i)] = JSON.parse(line.slice(i + 1)); } catch (e) {}
-    });
-    var pathOf = function (id, depth) {
-      var m = meta[id];
-      if (!m || depth > 50) return null;
-      if (m.deleted || m.parent === 'trash') return null;
-      if (!m.parent) return m.visibleName;
-      var up = pathOf(m.parent, depth + 1);
-      return up === null ? null : up + ' › ' + m.visibleName;
-    };
-    var out = [], count = {};
-    Object.keys(meta).forEach(function (id) {
-      if (meta[id].type !== 'CollectionType') return;
-      var p = pathOf(id, 0);
-      if (p !== null) { out.push([p, id]); count[p] = (count[p] || 0) + 1; }
-    });
-    // Same-named folders in one place: add the uuid prefix so each label stays pickable.
-    out.forEach(function (r) { if (count[r[0]] > 1) r[0] += ' [' + r[1].slice(0, 8) + ']'; });
-    out.sort(function (a, b) { return a[0].localeCompare(b[0], undefined, { numeric: true }); });
-    return out.map(function (r) { return r[1] + '\t' + r[0]; }).join('\n');
-  }
-  if (mode === 'new-doc') {           // listings after, before [, expected name] -> new name
-    var before = {};
-    JSON.parse(readFile(argv[2])).forEach(function (d) { before[d.ID] = true; });
-    var added = JSON.parse(text).filter(function (d) {
-      return !before[d.ID] && d.Type !== 'CollectionType';
-    });
-    // Prefer the expected title (PDFs), compared in one Unicode form: macOS file names
-    // are often decomposed (NFD), the tablet may store composed (NFC). Otherwise, e.g.
-    // for EPUBs (titled by the book), take the only new document there is.
-    var nfc = function (s) { return String(s || '').normalize('NFC'); };
-    var want = nfc(argv[3]);
-    var hit = added.filter(function (d) { return nfc(d.VisibleName) === want; });
-    if (want && hit.length) return hit[0].VisibleName;
-    return added.length === 1 ? added[0].VisibleName : '';
-  }
-  throw new Error('unknown mode ' + mode);
-}
-JS
-jxa() { osascript -l JavaScript -e "$JXA" "$@"; }
-
-tablet "cd $XOCHITL && for f in *.metadata; do grep -q CollectionType \"\$f\" || continue; \
-  printf '%s\t' \"\${f%.metadata}\"; tr -d '\n\r' < \"\$f\"; echo; done" > "$work/meta.txt"
+rm_read_meta "$work/meta.txt" folders
 jxa folders "$work/meta.txt" > "$work/folders.tsv"
 
 if [[ $list_only -eq 1 ]]; then cat "$work/folders.tsv"; exit 0; fi
-
-# Cancel (AppleScript error -128) quits quietly; any other dialog failure (e.g. macOS
-# denied automation permission) is reported.
-dialog_failed() {
-  if grep -q -- '-128' "$work/osa.err" 2>/dev/null; then exit 0; fi
-  die "the dialog failed: $(tail -n 1 "$work/osa.err" 2>/dev/null)"
-}
 
 ROOT_LABEL="Library (top level)"
 folder_id="" folder_label=$ROOT_LABEL
@@ -313,29 +152,13 @@ OSA
   fi
 fi
 if [[ -n $folder ]]; then
-  # An exact uuid or full path wins; only then fall back to the last path component. The
-  # query goes in via the environment: `awk -v` would mangle backslashes in it.
-  matches=$(Q=$folder awk -F'\t' 'BEGIN {q = ENVIRON["Q"]} $1 == q || $2 == q' "$work/folders.tsv")
-  if [[ -z $matches ]]; then
-    matches=$(Q=$folder awk -F'\t' 'BEGIN {q = ENVIRON["Q"]}
-      {n = split($2, p, " › "); if (p[n] == q) print}' "$work/folders.tsv")
-  fi
-  [[ -n $matches ]] || die "no folder '$folder' on the tablet (see --list-folders)"
-  [[ $(printf '%s\n' "$matches" | wc -l | tr -d ' ') -eq 1 ]] ||
-    die "folder name '$folder' is ambiguous, use its full path or uuid: $(printf '%s\n' "$matches" | cut -f2 | tr '\n' ';')"
-  folder_id=$(printf '%s' "$matches" | cut -f1)
-  folder_label=$(printf '%s' "$matches" | cut -f2)
+  rm_resolve "$work/folders.tsv" "$folder" folder "see --list-folders"
+  folder_id=$(printf '%s' "$match" | cut -f1)
+  folder_label=$(printf '%s' "$match" | cut -f2)
 fi
 
 # --- tunnel to the web interface and upload --------------------------------------------
-port=""
-for try in 1 2 3; do
-  p=$((20000 + RANDOM % 10000))
-  if ssh -S "$ctl" -O forward -L "127.0.0.1:$p:$WEB_UI" tablet >/dev/null 2>&1; then
-    port=$p; break; fi
-done
-[[ -n $port ]] || die "could not open an SSH tunnel to $host"
-web=http://127.0.0.1:$port
+rm_tunnel
 
 # The web UI uploads into its "current folder", which listing a folder sets. That state
 # is global on the tablet, so hold the tablet lock from here on: another upload (from

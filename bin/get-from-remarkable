@@ -1,0 +1,141 @@
+#!/bin/bash
+# get-from-remarkable: download documents and notebooks from a reMarkable tablet as PDF,
+# with handwriting and highlights rendered in, over SSH.
+#
+# Uses the tablet's own web interface (as send-to-remarkable does) through an SSH tunnel:
+# the tablet renders the PDF itself, so notebooks, annotated PDFs and EPUBs all come out
+# as they look on the screen. Works over USB, home WiFi or a phone hotspot.
+#
+# Usage:
+#   get-from-remarkable [options] DOCUMENT...
+#     DOCUMENT            its name, its full path ("Work › Notes") or its uuid
+#     -o, --output DIR    where to save; default is the current directory
+#     -c, --choose        pick the documents in a dialog (most recently changed first)
+#     -r, --reveal        show the downloaded files in Finder
+#     -l, --list          print the tablet's documents (uuid, path), newest first, and exit
+#     -h, --help
+#
+# An existing file is never overwritten: the download gets " 2", " 3", ... appended.
+# Rendering a long notebook takes the tablet a while (about a second per page).
+#
+# Finding the tablet, the pinned host key and the SSH setup are as in send-to-remarkable
+# (see send-to-remarkable --help); both share lib/remarkable.sh.
+set -euo pipefail
+
+RM_TITLE="Get from reMarkable" RM_CMD=get-from-remarkable
+self=$0
+while [[ -L $self ]]; do
+  t=$(readlink "$self"); if [[ $t == /* ]]; then self=$t; else self=$(dirname "$self")/$t; fi
+done
+REPO_DIR=$(cd "$(dirname "$self")/.." && pwd)
+
+out_dir=. choose=0 reveal=0 list_only=0 gui=0 docs=()
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o|--output) out_dir=${2:?--output needs a value}; shift 2 ;;
+    -c|--choose) choose=1; shift ;;
+    -r|--reveal) reveal=1; shift ;;
+    -l|--list) list_only=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; docs+=("$@"); break ;;
+    -*) usage >&2; exit 2 ;;
+    *) docs+=("$1"); shift ;;
+  esac
+done
+[[ $choose -eq 1 && ! -t 0 ]] && gui=1
+# shellcheck source=lib/remarkable.sh
+source "$REPO_DIR/lib/remarkable.sh"
+trap 'die "unexpected error at line $LINENO (run get-from-remarkable in Terminal for details)"' ERR
+
+if [[ $list_only -eq 0 ]]; then
+  [[ ${#docs[@]} -gt 0 || $choose -eq 1 ]] || { usage >&2; exit 2; }
+  [[ -d $out_dir ]] || die "not a folder: $out_dir"
+  [[ -w $out_dir ]] || die "cannot write to $out_dir"
+  out_dir=$(cd "$out_dir" && pwd)
+fi
+
+rm_connect
+rm_read_meta "$work/meta.txt"
+jxa documents "$work/meta.txt" > "$work/docs.tsv"
+
+if [[ $list_only -eq 1 ]]; then cat "$work/docs.tsv"; exit 0; fi
+
+# --- which documents -------------------------------------------------------------------
+picked=()   # "uuid<TAB>path" lines
+for d in ${docs[@]+"${docs[@]}"}; do
+  rm_resolve "$work/docs.tsv" "$d" document "see --list"
+  picked+=("$match")
+done
+if [[ $choose -eq 1 ]]; then
+  labels=()
+  while IFS=$'\t' read -r _ p; do labels+=("$p"); done < "$work/docs.tsv"
+  [[ ${#labels[@]} -gt 0 ]] || die "the tablet has no documents"
+  # One label per line back: choose from list returns a list, joined here with linefeeds.
+  osascript - "${labels[@]}" > "$work/chosen.txt" 2>"$work/osa.err" <<'OSA' || dialog_failed
+on run argv
+  set r to choose from list argv with title "Get from reMarkable" with prompt "Documents to download (⌘-click for more):" with multiple selections allowed
+  if r is false then return ""
+  set AppleScript's text item delimiters to linefeed
+  return r as text
+end run
+OSA
+  while IFS= read -r label; do
+    [[ -n $label ]] || continue
+    # Labels are unique (lib adds a uuid prefix to duplicates), so match the path exactly.
+    line=$(L=$label awk -F'\t' 'BEGIN {l = ENVIRON["L"]} $2 == l {print; exit}' "$work/docs.tsv")
+    [[ -n $line ]] && picked+=("$line")
+  done < "$work/chosen.txt"
+  [[ ${#picked[@]} -gt 0 ]] || exit 0
+fi
+
+# --- download --------------------------------------------------------------------------
+rm_tunnel
+# The tablet renders the PDF on request. Firmware versions differ in the path the web UI
+# uses for it, so try both, and accept only an actual PDF.
+fetch_pdf() {   # uuid outfile
+  local path code
+  for path in pdf placeholder; do
+    code=$(curl -s -m 1800 -o "$2" -w '%{http_code}' \
+      -H "Origin: http://10.11.99.1" -H "Referer: http://10.11.99.1/" \
+      "$web/download/$1/$path") || code=000
+    if [[ $code == 200 ]] && [[ $(head -c 4 "$2") == %PDF ]]; then return 0; fi
+  done
+  return 1
+}
+# Wait for the web interface (it needs some seconds after the tablet wakes).
+for try in 1 2 3 4 5 6; do
+  curl -sf -m 20 -X POST "$web/documents/" -o /dev/null && break
+  [[ $try -eq 6 ]] &&
+    die "the tablet's web interface does not answer; turn on Settings > Storage > USB web interface"
+  sleep 3
+done
+
+n=${#picked[@]}
+if [[ $gui -eq 1 ]]; then
+  if [[ $n -eq 1 ]]; then notify "Downloading '$(cut -f2 <<<"${picked[0]}" | sed 's/.* › //')'…"
+  else notify "Downloading $n documents…"; fi
+fi
+
+saved=()
+for line in "${picked[@]}"; do
+  id=${line%%$'\t'*} label=${line#*$'\t'}
+  name=${label##* › }
+  name=${name% \[*\]}   # the [uuid] lib adds to duplicate names; " 2" is added instead
+  # File-name safe: no '/' or ':' (Finder shows ':' as '/'), no leading dot.
+  name=${name//\//-}; name=${name//:/-}; name=${name#.}
+  [[ -n $name ]] || name=$id
+  dest="$out_dir/$name.pdf" k=2
+  while [[ -e $dest ]]; do dest="$out_dir/$name $k.pdf"; k=$((k + 1)); done
+  fetch_pdf "$id" "$work/dl.pdf" ||
+    die "could not download '$label' (HTTP error or not a PDF: $(head -c 200 "$work/dl.pdf" 2>/dev/null | tr -cd '[:print:]'))"
+  mv "$work/dl.pdf" "$dest"
+  echo "saved: $label -> $dest"
+  saved+=("$dest")
+done
+
+if [[ $reveal -eq 1 ]]; then open -R "${saved[@]}" 2>/dev/null || true; fi
+if [[ $n -eq 1 ]]; then info "Saved '$(basename "${saved[0]}")' to $(basename "$out_dir")"
+else info "Saved $n documents to $(basename "$out_dir")"; fi

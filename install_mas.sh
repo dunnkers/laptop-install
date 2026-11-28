@@ -8,6 +8,7 @@ apps=(
     "937984704 Amphetamine"
     "6471380298 StopTheMadness Pro"
     "302584613 Amazon Kindle"
+    "1336634154 ShellFish"
 )
 
 installed=$(mas list 2>/dev/null)
@@ -60,3 +61,7 @@ for app in "${apps[@]}"; do
         fi
     fi
 done
+
+# ShellFish (SSH/SFTP, also on the iPhone; runs the reMarkable shortcuts, see remarkable/)
+# keeps its settings in a protected app container, so its iCloud Sync cannot be set here.
+echo "  ShellFish: turn on SSH Keys > iCloud Sync once, so servers and keys reach the iPhone."

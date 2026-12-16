@@ -95,15 +95,19 @@ fi
 rm_tunnel
 # The tablet renders the PDF on request. Firmware versions differ in the path the web UI
 # uses for it, so try both, and accept only an actual PDF.
-# fetch_pdf: 0 got a PDF; else $code is the last HTTP status (000: no answer).
+# fetch_pdf: 0 got a PDF; else $code is the HTTP status (000: no answer), 500 if either
+# path gave one (a 404 from the other, a path this firmware lacks, says less), and the
+# outfile holds that response's body.
 fetch_pdf() {   # uuid outfile
-  local path
+  local path saw500=0 body500=""
   for path in pdf placeholder; do
     code=$(curl -s -m 1800 -o "$2" -w '%{http_code}' \
       -H "Origin: http://10.11.99.1" -H "Referer: http://10.11.99.1/" \
       "$web/download/$1/$path") || code=000
     if [[ $code == 200 ]] && [[ $(head -c 4 "$2") == %PDF ]]; then return 0; fi
+    if [[ $code == 500 ]]; then saw500=1; body500=$(head -c 200 "$2" 2>/dev/null | tr -cd '[:print:]'); fi
   done
+  if [[ $saw500 -eq 1 ]]; then code=500; printf '%s' "$body500" > "$2"; fi
   return 1
 }
 # HTTP 500 can mean xochitl's temp folder was cleaned out of /tmp: remarkable/rm-tmpfix

@@ -148,22 +148,27 @@ out="$dir/$name.pdf"
 
 # The tablet renders the PDF on request (about a second per notebook page). Firmware
 # versions differ in the path the web UI uses for it, so try both; accept only a PDF.
-# fetch: 0 got a PDF; else $err says why (wget's message, or "not a PDF").
+# fetch: 0 got a PDF; else $err says why (wget's message, or "not a PDF"). An HTTP 500
+# from either path wins: a 404 from the other one (a path this firmware lacks) says less.
 fetch() {
+  e500=""
   for path in pdf placeholder; do
     if err=$(wget -q -T 1800 -O "$out" "$WEB/download/$id/$path" 2>&1) &&
        [ "$(dd if="$out" bs=4 count=1 2>/dev/null)" = "%PDF" ]; then return 0; fi
     [ -n "$err" ] || err="not a PDF"
+    case $err in *" 500"*) e500=$err ;; esac
   done
+  [ -z "$e500" ] || err=$e500
   return 1
 }
-# Not reachable: retry while the web interface wakes up (some seconds after the tablet).
+# Not reachable: retry while the web interface wakes up (some seconds after the tablet);
+# a render that times out is not retried.
 # HTTP 500: xochitl's temp folder may have been cleaned out of /tmp; rm-tmpfix makes it
 # again, once.
 tries=0 fixed=0
 until fetch; do
   case $err in
-    *"can't connect"*|*refused*|*"timed out"*)
+    *"can't connect"*)
       tries=$((tries + 1))
       if [ "$tries" -ge 6 ]; then
         rm -rf "$dir"

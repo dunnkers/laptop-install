@@ -341,7 +341,8 @@ def main():
     print(f"✓ {args.output}")
     if args.open:
         subprocess.run(["open", args.output], check=True)
-        print("  Shortcuts asks for your Reducto API key while importing.")
+        print("  Click Add Shortcut, then paste your Reducto API key into the Text action at the top of the shortcut.")
+        print("  Mac: enable Shortcuts > Settings > Advanced > Allow Running Scripts (to save the .md next to the file).")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Build the "Convert to Markdown" shortcut (iOS share sheet + macOS Finder Quick Action).
+
+Sends each shared document to Reducto's Parse API (model r-1 mini) and gets Markdown back:
+  1. POST {base}/upload (multipart, field "file")       -> {"file_id": "reducto://..."}
+  2. POST {base}/parse  (JSON, r-1-mini, md tables, no chunking) -> result.chunks[].content
+     (result.type "url" for large results: the chunks are fetched from result.url)
+  3. All documents' Markdown is turned into rich text and copied to the clipboard, so it pastes
+     formatted into Craft, Notes or Journal.
+  4. Mac: saves "<name>.md" next to each original (Run Shell Script; needs Shortcuts > Settings >
+     Advanced > Allow Running Scripts). iPhone/iPad: opens the share sheet with the .md files.
+
+The Reducto API key is NOT in this repo or the built file: after importing, paste it into the Text
+action at the top of the shortcut. It then lives only in Shortcuts' own sandboxed data, synced to the
+iPhone. Shortcuts cannot reach the iOS Keychain; an import question kept re-asking on import. After a
+rebuild + re-import, paste it again. Docs: https://docs.reducto.ai/parse/r-1
+
+Usage: build-convert-to-markdown [--base-url URL] [--output PATH] [--open]
+  --base-url  Reducto region (default https://eu.platform.reducto.ai; US: https://platform.reducto.ai)
+  --output    where to write the signed shortcut (default ~/Downloads/Convert to Markdown.shortcut)
+  --open      import it into Shortcuts on this Mac afterwards (it syncs to the iPhone via iCloud)
+"""
+import argparse
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import uuid
+
+NAME = "Convert to Markdown"
+OBJ = "￼"  # Shortcuts' placeholder for an inline variable in a text field
+
+
+# --- serialization helpers -------------------------------------------------------------------
+
+def var(name):
+    """Reference to a named variable (Set Variable / Repeat Item / ...)."""
+    if name == "Shortcut Input":
+        return {"Type": "ExtensionInput"}
+    return {"Type": "Variable", "VariableName": name}
+
+
+def attachment(name):
+    """A whole parameter set to one variable."""
+    return {"Value": var(name), "WFSerializationType": "WFTextTokenAttachment"}
+
+
+def text(*parts):
+    """A text field mixing literal strings and variables: text("Bearer ", Var("Key"))."""
+    s, ranges = "", {}
+    for p in parts:
+        if isinstance(p, Var):
+            # Ranges count UTF-16 code units.
+            ranges["{%d, 1}" % (len(s.encode("utf-16-le")) // 2)] = var(p.name)
+            s += OBJ
+        else:
+            s += p
+    value = {"string": s}
+    if ranges:
+        value["attachmentsByRange"] = ranges
+    return {"Value": value, "WFSerializationType": "WFTextTokenString"}
+
+
+class Var:
+    def __init__(self, name):
+        self.name = name
+
+
+def dict_field(items):
+    """WFDictionaryFieldValue for headers / form values. items: [(key, type, value)]."""
+    out = []
+    for key, item_type, value in items:
+        out.append({"WFItemType": item_type, "WFKey": text(key), "WFValue": value})
+    return {"Value": {"WFDictionaryFieldValueItems": out}, "WFSerializationType": "WFDictionaryFieldValue"}
+
+
+def nested(items):
+    """A nested JSON object inside a dictionary field (Shortcuts wraps it in two WFDictionaryFieldValue layers)."""
+    return {"Value": dict_field(items), "WFSerializationType": "WFDictionaryFieldValue"}
+
+
+ITEM_TEXT, ITEM_DICT, ITEM_FILE = 0, 1, 5
+IS, HAS_ANY_VALUE = 4, 100
+
+
+class Builder:
+    def __init__(self):
+        self.actions = []
+        self.questions = []
+
+    def add(self, ident, **params):
+        params.setdefault("UUID", str(uuid.uuid4()).upper())
+        self.actions.append({"WFWorkflowActionIdentifier": "is.workflow.actions." + ident,
+                             "WFWorkflowActionParameters": params})
+        return len(self.actions) - 1
+
+    def set_var(self, name, source=None):
+        """Set Variable `name` to the previous action's output (or to variable `source`)."""
+        if source is None:
+            prev = self.actions[-1]["WFWorkflowActionParameters"]["UUID"]
+            value = {"Value": {"Type": "ActionOutput", "OutputUUID": prev, "OutputName": name},
+                     "WFSerializationType": "WFTextTokenAttachment"}
+        else:
+            value = attachment(source)
+        self.add("setvariable", WFVariableName=name, WFInput=value)
+
+    def comment(self, s):
+        self.add("comment", WFCommentActionText=s)
+
+    def text_action(self, *parts):
+        return self.add("gettext", WFTextActionText=text(*parts))
+
+    def get_value(self, source, key):
+        self.add("getvalueforkey", WFInput=attachment(source), WFDictionaryKey=key,
+                 WFGetDictionaryValueType="Value")
+
+    # Control flow: blocks share a GroupingIdentifier; mode 0 = start, 1 = otherwise/middle, 2 = end.
+    def if_(self, name, condition, string=None):
+        gid = str(uuid.uuid4()).upper()
+        cond = {"WFCondition": condition, "WFInput": {"Type": "Variable", "Variable": attachment(name)}}
+        if string is None:
+            params = {"GroupingIdentifier": gid, "WFControlFlowMode": 0, **cond}
+        else:
+            # Comparing with a value: Shortcuts 27 shows the flat WFConditionalActionString form with
+            # an empty value, so use the filter-template form it writes itself, with a text value.
+            cond["WFConditionalActionString"] = text(string)
+            params = {"GroupingIdentifier": gid, "WFControlFlowMode": 0, "WFConditions": {
+                "Value": {"WFActionParameterFilterPrefix": 1, "WFActionParameterFilterTemplates": [cond]},
+                "WFSerializationType": "WFContentPredicateTableTemplate"}}
+        self.add("conditional", **params)
+        return gid
+
+    def otherwise(self, gid):
+        self.add("conditional", GroupingIdentifier=gid, WFControlFlowMode=1)
+
+    def end_if(self, gid):
+        self.add("conditional", GroupingIdentifier=gid, WFControlFlowMode=2)
+
+    def repeat_each(self, name):
+        gid = str(uuid.uuid4()).upper()
+        self.add("repeat.each", GroupingIdentifier=gid, WFControlFlowMode=0, WFInput=attachment(name))
+        return gid
+
+    def end_repeat(self, gid):
+        self.add("repeat.each", GroupingIdentifier=gid, WFControlFlowMode=2)
+
+    def fail(self, title, *message):
+        self.add("alert", WFAlertActionTitle=title, WFAlertActionMessage=text(*message),
+                 WFAlertActionCancelButtonShown=False)
+        self.add("exit")
+
+
+# --- the shortcut ----------------------------------------------------------------------------
+
+MAC_SAVE_SCRIPT = r"""# stdin: the Markdown. The base64 string below: path of the original document.
+src=$(print -r -- "$1" | base64 -D)
+dest="${src:r}.md"
+n=2
+while [[ -e "$dest" ]]; do dest="${src:r} $((n++)).md"; done
+cat > "$dest"
+print -r -- "$dest"
+"""
+
+
+def build(base_url):
+    b = Builder()
+    b.comment(f"{NAME} · built by laptop-install/shortcuts/build-convert-to-markdown\n"
+              "Sends documents to Reducto (r-1 mini) and returns Markdown: rich text on the clipboard, "
+              "a .md next to the file (Mac) or in the share sheet (iPhone).\n"
+              "Mac: needs Shortcuts > Settings > Advanced > Allow Running Scripts.")
+
+    # The API key is pasted by hand into this Text action after importing: it then lives only in
+    # Shortcuts' own (sandboxed, iCloud-synced) data. Shortcuts cannot reach the iOS Keychain, and an
+    # import question kept re-asking on import. A plain string, so the field is easy to edit.
+    b.comment("⬇ Paste your Reducto API key (studio.reducto.ai > API Keys) into this Text action.")
+    b.add("gettext", WFTextActionText="")
+    b.set_var("API Key")
+    g = b.if_("API Key", HAS_ANY_VALUE)
+    b.otherwise(g)
+    b.fail("Reducto API key missing",
+           "Open the Convert to Markdown shortcut in Shortcuts and paste your Reducto API key "
+           "(studio.reducto.ai > API Keys) into the Text action at the top.")
+    b.end_if(g)
+    b.text_action(base_url)
+    b.set_var("Base URL")
+
+    b.add("getdevicedetails", WFDeviceDetail="Device Model")
+    b.set_var("Device")
+
+    auth = (("Authorization", ITEM_TEXT, text("Bearer ", Var("API Key"))),)
+
+    loop = b.repeat_each("Shortcut Input")
+    b.set_var("Document", "Repeat Item")
+    b.add("properties.files", WFFolder=attachment("Document"), WFContentItemPropertyName="Name")
+    b.set_var("Doc Name")
+
+    # 1. Upload.
+    b.add("downloadurl", WFURL=text(Var("Base URL"), "/upload"), WFHTTPMethod="POST", ShowHeaders=True,
+          WFHTTPHeaders=dict_field(auth), WFHTTPBodyType="Form",
+          WFFormValues=dict_field((("file", ITEM_FILE,
+                                    # A file needs both layers; without the inner one no file is sent,
+                                    # and /parse then answers 404 "The file may have expired".
+                                    {"Value": attachment("Document"),
+                                     "WFSerializationType": "WFTokenAttachmentParameterState"}),)))
+    b.set_var("Upload Response")
+    b.get_value("Upload Response", "file_id")
+    b.set_var("File ID")
+    g = b.if_("File ID", HAS_ANY_VALUE)
+    b.otherwise(g)
+    b.fail("Reducto upload failed", Var("Doc Name"), "\n\n", Var("Upload Response"),
+           "\n\nWrong key? Edit it in the Text action at the top of the shortcut.")
+    b.end_if(g)
+
+    # 2. Parse (sync). One chunk with chunking disabled; tables as Markdown.
+    body = (
+        ("input", ITEM_TEXT, text(Var("File ID"))),
+        ("settings", ITEM_DICT, nested((("model", ITEM_TEXT, text("r-1-mini")),))),
+        ("formatting", ITEM_DICT, nested((("table_output_format", ITEM_TEXT, text("md")),))),
+        ("retrieval", ITEM_DICT, nested((("chunking", ITEM_DICT,
+                                         nested((("chunk_mode", ITEM_TEXT, text("disabled")),))),))),
+    )
+    b.add("downloadurl", WFURL=text(Var("Base URL"), "/parse"), WFHTTPMethod="POST", ShowHeaders=True,
+          WFHTTPHeaders=dict_field(auth), WFHTTPBodyType="JSON", WFJSONValues=dict_field(body))
+    b.set_var("Parse Response")
+    # A key path on an empty response stops the shortcut with a cryptic error: check first.
+    g = b.if_("Parse Response", HAS_ANY_VALUE)
+    b.otherwise(g)
+    b.fail("Reducto parse failed", Var("Doc Name"), "\n\nReducto returned an empty response.")
+    b.end_if(g)
+    b.get_value("Parse Response", "result")
+    b.set_var("Result")
+    g = b.if_("Result", HAS_ANY_VALUE)
+    b.otherwise(g)
+    b.fail("Reducto parse failed", Var("Doc Name"), "\n\n", Var("Parse Response"))
+    b.end_if(g)
+    # Large result (result.type "url"): the chunks are at result.url (a list, or an object with
+    # "chunks"). Checked as "has any value", which needs no comparison value.
+    b.get_value("Parse Response", "result.url")
+    b.set_var("Result URL")
+    g = b.if_("Result URL", HAS_ANY_VALUE)
+    b.add("downloadurl", WFURL=text(Var("Result URL")), WFHTTPMethod="GET")
+    b.set_var("Result Body")
+    b.get_value("Result Body", "chunks")
+    b.set_var("Chunks")
+    g2 = b.if_("Chunks", HAS_ANY_VALUE)
+    b.otherwise(g2)
+    b.set_var("Chunks", "Result Body")
+    b.end_if(g2)
+    b.otherwise(g)
+    b.get_value("Parse Response", "result.chunks")
+    b.set_var("Chunks")
+    b.end_if(g)
+
+    g = b.if_("Chunks", HAS_ANY_VALUE)
+    b.otherwise(g)
+    b.fail("Reducto parse failed", Var("Doc Name"), "\n\n", Var("Parse Response"))
+    b.end_if(g)
+
+    b.add("nothing")  # clear Chunk Texts from the previous document
+    b.set_var("Chunk Texts")
+    inner = b.repeat_each("Chunks")
+    b.get_value("Repeat Item 2", "content")  # the nested loop's item is "Repeat Item 2"
+    b.set_var("Chunk Text")
+    b.add("appendvariable", WFVariableName="Chunk Texts", WFInput=attachment("Chunk Text"))
+    b.end_repeat(inner)
+    b.add("text.combine", text=attachment("Chunk Texts"), WFTextSeparator="Custom", WFTextCustomSeparator="\n\n")
+    b.set_var("Markdown")
+    b.add("appendvariable", WFVariableName="All Markdown", WFInput=attachment("Markdown"))
+
+    # 3. Save / collect the .md file.
+    g = b.if_("Device", IS, "Mac")
+    b.add("properties.files", WFFolder=attachment("Document"), WFContentItemPropertyName="File Path")
+    b.set_var("Doc Path")
+    b.add("base64encode", WFInput=attachment("Doc Path"), WFBase64LineBreakMode="None")
+    b.set_var("Doc Path B64")
+    # The path goes into the script base64-encoded in single quotes, so no file name can break the quoting.
+    before, after = MAC_SAVE_SCRIPT.split('"$1"', 1)
+    b.add("runshellscript", Script=text(before, "'", Var("Doc Path B64"), "'", after),
+          Input=attachment("Markdown"), Shell="/bin/zsh", InputMode="to stdin")
+    b.otherwise(g)
+    b.add("setitemname", WFInput=attachment("Markdown"), WFName=text(Var("Doc Name"), ".md"),
+          WFDontIncludeFileExtension=False)
+    b.set_var("Markdown File")
+    b.add("appendvariable", WFVariableName="Markdown Files", WFInput=attachment("Markdown File"))
+    b.end_if(g)
+    b.end_repeat(loop)
+
+    # 4. Rich text on the clipboard (all documents), then notify / share.
+    b.add("text.combine", text=attachment("All Markdown"), WFTextSeparator="Custom",
+          WFTextCustomSeparator="\n\n---\n\n")
+    b.set_var("Combined")
+    b.add("getrichtextfrommarkdown", WFInput=attachment("Combined"))
+    b.set_var("Rich Text")
+    b.add("setclipboard", WFInput=attachment("Rich Text"))
+
+    g = b.if_("Device", IS, "Mac")
+    b.add("notification", WFNotificationActionTitle=NAME,
+          WFNotificationActionBody=text("Copied as rich text; saved the .md next to the original."),
+          WFNotificationActionSound=False)
+    b.otherwise(g)
+    b.add("share", WFInput=attachment("Markdown Files"))
+    b.end_if(g)
+
+    return {
+        "WFWorkflowActions": b.actions,
+        "WFWorkflowImportQuestions": b.questions,
+        "WFWorkflowClientVersion": "5037.0.19",
+        "WFWorkflowMinimumClientVersion": 1113,
+        "WFWorkflowMinimumClientVersionString": "1113",
+        "WFWorkflowIcon": {"WFWorkflowIconGlyphNumber": 59511, "WFWorkflowIconStartColor": 463140863},
+        "WFWorkflowTypes": ["ActionExtension", "QuickActions", "WFWorkflowTypeShowInSearch"],
+        "WFQuickActionSurfaces": ["Finder"],
+        "WFWorkflowInputContentItemClasses": ["WFPDFContentItem", "WFGenericFileContentItem", "WFImageContentItem"],
+        "WFWorkflowHasShortcutInputVariables": True,
+        "WFWorkflowHasOutputFallback": False,
+        "WFWorkflowOutputContentItemClasses": [],
+        "WFWorkflowNoInputBehavior": {"Name": "WFWorkflowNoInputBehaviorAskForInput",
+                                      "Parameters": {"ItemClass": "WFGenericFileContentItem"}},
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--base-url", default="https://eu.platform.reducto.ai")
+    ap.add_argument("--output", default=os.path.expanduser(f"~/Downloads/{NAME}.shortcut"))
+    ap.add_argument("--open", action="store_true")
+    ap.add_argument("--unsigned", help="also write the unsigned plist here (for inspection)")
+    args = ap.parse_args()
+
+    workflow = build(args.base_url.rstrip("/"))
+    with tempfile.TemporaryDirectory() as tmp:
+        unsigned = os.path.join(tmp, "unsigned.shortcut")
+        with open(unsigned, "wb") as fh:
+            plistlib.dump(workflow, fh, fmt=plistlib.FMT_BINARY)
+        if args.unsigned:
+            with open(args.unsigned, "wb") as fh:
+                plistlib.dump(workflow, fh, fmt=plistlib.FMT_XML)
+        subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", unsigned, "--output", args.output],
+                       check=True)
+    print(f"✓ {args.output}")
+    if args.open:
+        subprocess.run(["open", args.output], check=True)
+        print("  Shortcuts asks for your Reducto API key while importing.")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

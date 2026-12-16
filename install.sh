@@ -25,6 +25,8 @@ sh install_talat.sh
 sh install_dock.sh
 sh install_hotcorners.sh
 sh install_quickactions.sh
+sh install_shortcuts.sh
+sh install_cherri_skill.sh
 sh install_hyperkey.sh
 sh install_maccy.sh
 sh install_swiftbar.sh

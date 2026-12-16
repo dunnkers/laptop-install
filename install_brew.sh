@@ -32,6 +32,7 @@ packages=(
     pkgconf
     protonpass/tap/pass-cli
     container
+    electrikmilk/cherri/cherri  # Cherri: compiles .cherri source to Shortcuts (official tap by its author)
 )
 
 casks=(
@@ -73,6 +74,7 @@ casks=(
 brew tap hashicorp/tap
 brew tap anomalyco/tap
 brew tap protonpass/tap
+brew tap electrikmilk/cherri
 # Proton VPN is pinned to 6.5.1: 6.5.2 fails to enable its system extension
 # on macOS 27 ("Cannot enable System Extension" / "VPN Protocol Not Supported").
 # Remove the pin (and casks/protonvpn-6-5-1.rb) once a fixed release ships.

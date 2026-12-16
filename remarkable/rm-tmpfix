@@ -1,0 +1,22 @@
+#!/bin/sh
+# rm-tmpfix: runs ON a reMarkable tablet (BusyBox sh). Recreates the temporary folder that
+# xochitl (the tablet's app) renders PDF exports into, when it has gone missing.
+#
+# xochitl makes /tmp/xochitl-XXXXXX once, when it starts, and renders every web-interface
+# PDF download (/download/<uuid>/pdf) in it. systemd-tmpfiles-clean deletes whatever in
+# /tmp is older than 10 days, so on a tablet that has run longer than that the folder can
+# be gone, and every export then fails with HTTP 500 ("failed to open output file
+# /tmp/xochitl-.../<name>.pdf for writing" in xochitl's log). The folder's name is random
+# and shows only in that log line, so this runs after such a failure: it takes the name
+# from xochitl's recent log and makes the folder again (empty, root-only, as xochitl did).
+#
+# Exit status: 0 folder recreated (retry the export), 1 nothing to fix.
+# Used by rm-export (installed beside it by `send-to-remarkable --install-tablet-import`)
+# and by get-from-remarkable on a Mac (piped to the tablet's sh).
+set -eu
+
+d=$(journalctl -u xochitl --since -10min -o cat --no-pager 2>/dev/null |
+  sed -n 's|.*failed to open output file \(/tmp/xochitl-[A-Za-z0-9]\{6,\}\)/.*|\1|p' | tail -n 1)
+[ -n "$d" ] && [ ! -e "$d" ] || exit 1
+mkdir -m 700 "$d"
+echo "rm-tmpfix: recreated $d" >&2

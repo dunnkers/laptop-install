@@ -15,7 +15,8 @@
 #     -c, --choose        pick the folder (and the title, for one PDF) in a dialog
 #     -l, --list-folders  print the tablet's folders (uuid, path) and exit
 #     --install-tablet-import
-#                         install remarkable/rm-import and rm-export on the tablet
+#                         install remarkable/rm-import and rm-export (with their helpers
+#                         rm-lock and rm-tmpfix) on the tablet
 #                         (/home/root/bin) for the iPhone shortcuts, create
 #                         /home/root/inbox and /home/root/outbox, and exit
 #     -h, --help
@@ -107,14 +108,14 @@ rmlock() { tablet "sh -s $*" < "$LOCK_SRC"; }
 
 # --- install the tablet-side importer (for the iPhone share-sheet shortcut) --------------
 if [[ $install_import -eq 1 ]]; then
-  for f in rm-lock rm-import rm-export; do
+  for f in rm-lock rm-tmpfix rm-import rm-export; do
     src=$REPO_DIR/remarkable/$f
     [[ -f $src ]] || die "not found: $src"
     tablet "mkdir -p /home/root/bin /home/root/inbox /home/root/outbox && cat > /home/root/bin/$f.new &&
       chmod 755 /home/root/bin/$f.new && mv /home/root/bin/$f.new /home/root/bin/$f" < "$src"
   done
   n=$(tablet '/home/root/bin/rm-import --list | wc -l')
-  echo "installed rm-import, rm-export and rm-lock in /home/root/bin on $host (sees $((n - 1)) folders)"
+  echo "installed rm-import, rm-export, rm-lock and rm-tmpfix in /home/root/bin on $host (sees $((n - 1)) folders)"
   exit 0
 fi
 

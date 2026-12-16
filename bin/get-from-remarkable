@@ -95,8 +95,9 @@ fi
 rm_tunnel
 # The tablet renders the PDF on request. Firmware versions differ in the path the web UI
 # uses for it, so try both, and accept only an actual PDF.
+# fetch_pdf: 0 got a PDF; else $code is the last HTTP status (000: no answer).
 fetch_pdf() {   # uuid outfile
-  local path code
+  local path
   for path in pdf placeholder; do
     code=$(curl -s -m 1800 -o "$2" -w '%{http_code}' \
       -H "Origin: http://10.11.99.1" -H "Referer: http://10.11.99.1/" \
@@ -105,13 +106,23 @@ fetch_pdf() {   # uuid outfile
   done
   return 1
 }
+# HTTP 500 can mean xochitl's temp folder was cleaned out of /tmp: remarkable/rm-tmpfix
+# (run by the tablet's sh) makes it again; then the download is retried, once per run.
+fixed=0
+fetch_or_fix() {   # uuid outfile
+  fetch_pdf "$@" && return 0
+  [[ $code == 500 && $fixed -eq 0 ]] || return 1
+  fixed=1
+  tablet "sh -s" < "$REPO_DIR/remarkable/rm-tmpfix" || return 1
+  fetch_pdf "$@"
+}
 # Wait for the web interface (it needs some seconds after the tablet wakes). Ask for its
 # start page: listing a folder (POST /documents/...) would change the web UI's global
 # "current folder" under an upload running at the same time.
 for try in 1 2 3 4 5 6; do
   curl -sf -m 20 "$web/" -o /dev/null && break
   [[ $try -eq 6 ]] &&
-    die "the tablet's web interface does not answer; turn on Settings > Storage > USB web interface"
+    die "the tablet's web interface does not answer: turn on Settings > Storage > USB web interface (once on, it works over Wi-Fi too, without a cable)"
   sleep 3
 done
 
@@ -133,8 +144,13 @@ for line in "${picked[@]}"; do
   dest="$out_dir/$name.pdf" k=2
   while [[ -e $dest ]]; do dest="$out_dir/$name $k.pdf"; k=$((k + 1)); done
   # One document that does not render must not stop the others.
-  if ! fetch_pdf "$id" "$work/dl.pdf"; then
-    reason="HTTP error or not a PDF: $(head -c 200 "$work/dl.pdf" 2>/dev/null | tr -cd '[:print:]')"
+  if ! fetch_or_fix "$id" "$work/dl.pdf"; then
+    case $code in
+      200) reason="the tablet sent something other than a PDF" ;;
+      500) reason="the tablet could not render it as a PDF, HTTP 500: $(head -c 200 "$work/dl.pdf" 2>/dev/null | tr -cd '[:print:]')" ;;
+      000) reason="no answer from the tablet's web interface" ;;
+      *) reason="HTTP $code" ;;
+    esac
     echo "$RM_CMD: could not download '$label' ($reason)" >&2
     failed+=("$label")
     continue

@@ -29,7 +29,7 @@
 #        f. Get Variable (output of c), so the Repeat collects the PDFs
 #   4. Share (Repeat Results), or Save File to a Files folder, or Quick Look
 #
-# Installed with rm-import into /home/root/bin by `send-to-remarkable
+# Installed with rm-import and rm-tmpfix into /home/root/bin by `send-to-remarkable
 # --install-tablet-import` (laptop-install repo). Needs the tablet's "USB web interface"
 # setting on. No upload lock is needed: downloading does not change the web interface's
 # current folder.
@@ -148,18 +148,36 @@ out="$dir/$name.pdf"
 
 # The tablet renders the PDF on request (about a second per notebook page). Firmware
 # versions differ in the path the web UI uses for it, so try both; accept only a PDF.
-# Retry while the web interface wakes up (some seconds after the tablet does).
-ok=0 tries=0
-while [ "$ok" -eq 0 ] && [ "$tries" -lt 6 ]; do
+# fetch: 0 got a PDF; else $err says why (wget's message, or "not a PDF").
+fetch() {
   for path in pdf placeholder; do
-    if wget -q -T 1800 -O "$out" "$WEB/download/$id/$path" 2>/dev/null &&
-       [ "$(dd if="$out" bs=4 count=1 2>/dev/null)" = "%PDF" ]; then ok=1; break; fi
+    if err=$(wget -q -T 1800 -O "$out" "$WEB/download/$id/$path" 2>&1) &&
+       [ "$(dd if="$out" bs=4 count=1 2>/dev/null)" = "%PDF" ]; then return 0; fi
+    [ -n "$err" ] || err="not a PDF"
   done
-  if [ "$ok" -eq 0 ]; then tries=$((tries + 1)); if [ "$tries" -lt 6 ]; then sleep 3; fi; fi
+  return 1
+}
+# Not reachable: retry while the web interface wakes up (some seconds after the tablet).
+# HTTP 500: xochitl's temp folder may have been cleaned out of /tmp; rm-tmpfix makes it
+# again, once.
+tries=0 fixed=0
+until fetch; do
+  case $err in
+    *"can't connect"*|*refused*|*"timed out"*)
+      tries=$((tries + 1))
+      if [ "$tries" -ge 6 ]; then
+        rm -rf "$dir"
+        die "the tablet's web interface does not answer: turn on Settings > Storage > USB web interface (once on, it works over Wi-Fi too, without a cable)"
+      fi
+      sleep 3 ;;
+    *" 500"*)
+      if [ "$fixed" -eq 0 ] && sh "${0%/*}/rm-tmpfix"; then fixed=1; continue; fi
+      rm -rf "$dir"
+      die "the tablet could not render '$label' as a PDF (HTTP 500; its log: journalctl -u xochitl)" ;;
+    *)
+      rm -rf "$dir"
+      die "could not export '$label': $err" ;;
+  esac
 done
-if [ "$ok" -eq 0 ]; then
-  rm -rf "$dir"
-  die "could not export '$label' (is Settings > Storage > USB web interface on?)"
-fi
 # No trailing newline: Shortcuts passes this output on as the Download path.
 printf '%s' "$out"

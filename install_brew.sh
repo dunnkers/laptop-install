@@ -32,6 +32,7 @@ packages=(
     pkgconf
     protonpass/tap/pass-cli
     container
+    ykman  # YubiKey Manager CLI (Yubico); the GUI is Yubico Authenticator in install_mas.sh
     electrikmilk/cherri/cherri  # Cherri: compiles .cherri source to Shortcuts (official tap by its author)
 )
 

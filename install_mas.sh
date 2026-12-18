@@ -1,3 +1,6 @@
+# mas can only install apps already in the Apple ID's purchases, free ones included.
+# For an app this account never got, mas fails with "No downloads initiated for ADAM ID";
+# click Get once in the App Store app, after which mas installs it on any Mac.
 apps=(
     # "1481853033 Strongbox Pro"
     "1609960918 Jomo - Screen Time Blocker"

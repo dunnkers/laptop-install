@@ -10,6 +10,8 @@ apps=(
     "302584613 Amazon Kindle"
     "1336634154 ShellFish"
     "1497506650 Yubico Authenticator"
+    "310633997 WhatsApp"
+    "1487937127 Craft"
 )
 
 installed=$(mas list 2>/dev/null)

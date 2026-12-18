@@ -43,7 +43,6 @@ casks=(
     visual-studio-code
     maccy
     # spotify  # Removed: "Apple cannot verify that spotify is free of malware that may harm your Mac" - install manually from https://www.spotify.com/download/mac/
-    whatsapp
     github
     google-chrome
     hyperkey
@@ -52,7 +51,6 @@ casks=(
     claude-code
     antigravity-cli
     claude
-    craft
     dbeaver-community
     db-browser-for-sqlite
     netnewswire
